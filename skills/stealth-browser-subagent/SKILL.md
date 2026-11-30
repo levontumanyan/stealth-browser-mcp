@@ -23,7 +23,7 @@ Give the subagent a self-contained brief specifying:
 ## Subagent Execution Workflow
 
 1. **Read the schema cheat-sheet once**:
-   - Read `~/.gemini/antigravity-cli/mcp/stealth-browser/instructions.md` once instead of reading individual tool `.json` schemas.
+   - Read the server's served `instructions` (or the `instructions://cheatsheet` resource) once instead of reading individual tool `.json` schemas. Some clients mirror this to a local instructions file.
 2. **Open and pin an owned tab**:
    - Call `new_tab(url="<target>", block_media=True)` (omit `block_media` when charts, images, or visual verification are needed).
    - Record the returned `tab_id=tN` and pass `tab="tN"` on every subsequent `stealth-browser` call. Never switch to or modify other open tabs.

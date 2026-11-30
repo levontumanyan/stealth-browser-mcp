@@ -135,8 +135,11 @@ Reusable agent workflows live in [`skills/`](skills/), one directory per skill w
 
 - `stealth-browser-audit` — mine local agent transcripts for stealth-browser usage, errors, latency, and workarounds.
 - `stealth-browser-subagent` — delegate heavy browser flows to an isolated subagent so DOM output stays out of the parent context.
+- `stealth-browser-usage` — workflow decisions beyond the served cheat-sheet: shared-daemon etiquette, owned tabs, delegation, and when to reach past `snapshot`/`extract`.
 
-Register the directory with your harness instead of copying files:
+Register the directory with your harness instead of copying files (replace `<checkout>` with this repo's path):
 
-- **OpenCode**: add `"~/repos/stealth-browser-mcp/skills"` to the `skills` array in your `opencode.jsonc`.
-- **Google Antigravity (`agy`)**: add `{ "path": "~/repos/stealth-browser-mcp/skills" }` to the `entries` of `~/.gemini/config/skills.json`.
+- **OpenCode**: add `"<checkout>/skills"` to the `skills` array in your `opencode.jsonc`.
+- **Google Antigravity (`agy`)**: add `{ "path": "<checkout>/skills" }` to the `entries` of `~/.gemini/config/skills.json`.
+
+Tool signatures and universal rules need no harness registration: the MCP server serves them as `instructions` and exposes them as the `instructions://cheatsheet` resource for any client that reads them.
