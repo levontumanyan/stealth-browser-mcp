@@ -1278,8 +1278,6 @@ class BrowserSessionManager:
 		]
 		if self.headless:
 			browser_args.append("--headless=new")
-		else:
-			browser_args.append("--no-startup-window")
 		apple_passwords_ext = _apple_passwords_ext_cache
 		if not apple_passwords_ext:
 			try:

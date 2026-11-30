@@ -269,7 +269,7 @@ def test_headed_launch_uses_background_open_without_focus_steal(sb, monkeypatch,
 	assert cmd[:5] == ["open", "-g", "-n", "-a", "/Applications/Chromium.app"]
 	assert "--args" in cmd
 	assert "--headless=new" not in cmd
-	assert "--no-startup-window" in cmd
+	assert "--no-startup-window" not in cmd
 	assert any(a.startswith("--remote-debugging-port=") for a in cmd)
 	assert "--load-extension=/tmp/fake-ext" in cmd
 
