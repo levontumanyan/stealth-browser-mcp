@@ -725,6 +725,8 @@ def _new_sess_state() -> dict[str, Any]:
 		"snapshot_calls": 0,
 		"snapshot_chars": 0,
 		"snapshot_rows": 0,
+		"snap_diff_calls": 0,
+		"snap_diff_chars": 0,
 		"last_js_intent": "",
 	}
 
@@ -849,6 +851,8 @@ def _extract_call_event(
 		ev["ne"] = 1
 	if shared_exec:
 		ev["se"] = 1
+	if raw_args.get("snap_diff"):
+		ev["sd"] = 1
 	if tool == "snapshot":
 		srows = len(SNAPSHOT_ROW_RE.findall(body))
 		if srows:
@@ -1175,6 +1179,9 @@ class AuditCollector:
 		self.call_chars: dict[str, list[int]] = collections.defaultdict(list)
 		self.call_input_chars: dict[str, list[int]] = collections.defaultdict(list)
 		self.call_latencies: dict[str, list[float]] = collections.defaultdict(list)
+		self.snap_diff_calls = 0
+		self.snap_diff_chars: list[int] = []
+		self.snap_diff_call_chars: dict[str, list[int]] = collections.defaultdict(list)
 		self.slow_calls: list[dict[str, Any]] = []
 		self.approval_wait_calls: list[dict[str, Any]] = []
 		self.mcp_timeouts: list[dict[str, Any]] = []
@@ -1236,6 +1243,7 @@ class AuditCollector:
 		for key, default in (
 			("first_call_at", None), ("last_call_at", None),
 			("snapshot_calls", 0), ("snapshot_chars", 0), ("snapshot_rows", 0),
+			("snap_diff_calls", 0), ("snap_diff_chars", 0),
 			("last_js_intent", ""),
 		):
 			sess_state.setdefault(key, default)
@@ -1247,6 +1255,12 @@ class AuditCollector:
 			sess_state["snapshot_calls"] += 1
 			sess_state["snapshot_chars"] += chars
 			sess_state["snapshot_rows"] += snap_rows
+		if ev.get("sd"):
+			self.snap_diff_calls += 1
+			self.snap_diff_chars.append(chars)
+			self.snap_diff_call_chars[tool].append(chars)
+			sess_state["snap_diff_calls"] += 1
+			sess_state["snap_diff_chars"] += chars
 
 		if sess_state["prev_tool"] == tool:
 			self.consecutive_same_tool[tool] += 1
@@ -1475,6 +1489,8 @@ class AuditCollector:
 			"snapshot_calls": sess_state.get("snapshot_calls", 0),
 			"snapshot_chars": sess_state.get("snapshot_chars", 0),
 			"snapshot_rows": sess_state.get("snapshot_rows", 0),
+			"snap_diff_calls": sess_state.get("snap_diff_calls", 0),
+			"snap_diff_chars": sess_state.get("snap_diff_chars", 0),
 			"is_subagent": any(b["sid"] == sid for b in self.browser_subagents),
 		})
 
@@ -2099,6 +2115,7 @@ class AuditCollector:
 			chars_list = self.call_chars[tool]
 			input_list = self.call_input_chars[tool]
 			lats = self.call_latencies[tool]
+			sd_chars = self.snap_diff_call_chars[tool]
 			tools_summary[tool] = {
 				"calls": cnt,
 				"share_pct": round(100.0 * cnt / total_calls, 2) if total_calls else 0.0,
@@ -2109,6 +2126,8 @@ class AuditCollector:
 				"total_chars": sum(chars_list),
 				"avg_input_chars": round(sum(input_list) / len(input_list), 1) if input_list else 0.0,
 				"total_input_chars": sum(input_list),
+				"snap_diff_calls": len(sd_chars),
+				"snap_diff_avg_chars": round(sum(sd_chars) / len(sd_chars), 1) if sd_chars else 0.0,
 				"median_latency_s": round(statistics.median(lats), 2) if lats else None,
 				"p95_latency_s": round(percentile(lats, 95), 2) if lats else None,
 				"error_types": dict(self.tool_errors[tool].most_common()),
@@ -2162,6 +2181,9 @@ class AuditCollector:
 				"auth_or_login_pct": round(100.0 * self.auth_sessions / total_sessions, 1) if total_sessions else 0.0,
 				"screenshot_total": self.screenshot_total,
 				"screenshot_followed_by_read": self.screenshot_followed_by_read,
+				"snap_diff_calls": self.snap_diff_calls,
+				"snap_diff_avg_output_chars": round(sum(self.snap_diff_chars) / len(self.snap_diff_chars), 1) if self.snap_diff_chars else 0.0,
+				"snap_diff_total_output_chars": sum(self.snap_diff_chars),
 				"error_then_retry": self.error_then_retry,
 				"total_output_chars": total_chars,
 				"calls_per_session": {

@@ -17,6 +17,12 @@ The server delivers a tool cheat-sheet as its `instructions` and via `instructio
 
 - Multi-step portal navigation, scraping, paginated reads, and forms go to the `stealth-browser-subagent` skill, so verbose snapshots and DOM payloads stay out of parent context.
 
+## Act And Verify In One Round Trip
+
+- After a state-changing action on a page you already snapshotted, prefer `click(snap_diff=True)` / `type(snap_diff=True)` over a full `snapshot(diff=True)` follow-up. The action response gains only the delta (`[+]`/`[~]`/`[-]` or `no changes`), so the act → verify loop costs one call instead of two.
+- `batch(..., snap_diff=True)` runs the whole sequence and emits ONE combined delta after the final step, not a delta per step.
+- `snap_diff` is off by default. It skips with a short note when no usable prior snapshot exists or the page/document changed; it never degrades into a full-tree dump. Snapshot the page first, then use diffs for incremental changes.
+
 ## Reaching Past The Basics
 
 - `state(...)` for in-memory framework stores (Next.js, Nuxt, Redux, React, Vue, Apollo, React Query).
