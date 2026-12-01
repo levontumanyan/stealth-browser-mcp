@@ -158,3 +158,7 @@ Other notable browser tools for AI agents, and how `stealth-browser-mcp` differs
 | [lightpanda-io/browser](https://github.com/lightpanda-io/browser) | Zig browser / CDP / MCP | Lightweight headless browser built from scratch in Zig (no rendering engine) for fast scraping and Markdown/JSON-LD extraction. |
 | [browser-use/browser-use](https://github.com/browser-use/browser-use) | Python/TS agent framework | Autonomous browser-agent loop that delegates whole multi-step web tasks out of the primary coding agent's context. |
 | [browserbase/stagehand](https://github.com/browserbase/stagehand) | TypeScript SDK | Semantic Playwright wrapper (`act()`, `extract()`, `observe()`) with self-healing locators for app-level browser automation. |
+
+---
+
+mcp-name: io.github.levontumanyan/stealth-browser-mcp
