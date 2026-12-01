@@ -20,6 +20,7 @@ dependencies = [
 [project.scripts]
 stealth-browser = "stealth_browser_cli:main"
 stealth-browser-audit = "stealth_browser_audit:main"
+stealth-browser-batch = "stealth_browser_batch:main"
 
 [project.urls]
 Homepage = "https://github.com/levontumanyan/stealth-browser-mcp"
@@ -35,5 +36,5 @@ dev = [
 path = "bin/stealth_browser.py"
 
 [tool.hatch.build.targets.wheel]
-only-include = ["bin/stealth_browser.py", "bin/stealth_browser_cli.py", "bin/stealth_browser_audit.py"]
+only-include = ["bin/stealth_browser.py", "bin/stealth_browser_cli.py", "bin/stealth_browser_audit.py", "bin/stealth_browser_batch.py"]
 sources = ["bin"]
