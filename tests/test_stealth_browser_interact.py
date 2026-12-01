@@ -109,6 +109,7 @@ def test_snapshot_passes_flags_and_formats_refs_and_hrefs(patch_page):
 	page = FakePage(url="https://bank.example.com/dashboard")
 	sample_items = {
 		"totalMatched": 3,
+		"docId": "doc-1",
 		"items": [
 			{
 				"index": 0,
@@ -146,12 +147,15 @@ def test_snapshot_passes_flags_and_formats_refs_and_hrefs(patch_page):
 		sb.snapshot(selector="#main", max_elements=50, tab=0, include_shadow=False, include_iframes=True)
 	)
 
-	page.evaluate.assert_awaited_once()
-	js_arg, payload = page.evaluate.call_args.args
+	assert page.evaluate.await_count == 2
+	js_arg, payload = page.evaluate.await_args_list[0].args
 	assert "shadowRoot" in js_arg
 	assert "contentDocument" in js_arg
 	assert "data-sb-ref" in js_arg
 	assert "querySelectorAll" in js_arg
+	assert "clearRefs" not in js_arg
+	assert "__sbNextRef" in js_arg
+	assert "__sbDocId" in js_arg
 	assert payload == {
 		"targetSelector": "#main",
 		"maxElements": 50,
@@ -359,7 +363,11 @@ def test_screenshot_annotate_auto_snapshots_and_always_cleans_up(patch_page):
 			return 0 if calls.count("annotate") == 1 else 3
 		if script == sb._SNAPSHOT_JS:
 			calls.append("snapshot")
-			return [{"index": 0, "ref": "e0", "tag": "button", "selector": "#ok", "text": "OK", "href": "", "attrs": ""}]
+			return {
+				"totalMatched": 1,
+				"docId": "doc-1",
+				"items": [{"index": 0, "ref": "e0", "tag": "button", "selector": "#ok", "text": "OK", "href": "", "attrs": ""}],
+			}
 		if script == sb._JS_REMOVE_OVERLAY:
 			calls.append("remove")
 			return None
