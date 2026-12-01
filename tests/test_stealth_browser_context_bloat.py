@@ -87,7 +87,7 @@ def test_snapshot_compact_cap_and_total_matched(sb, monkeypatch):
 	assert "href=" not in out
 
 	out_filtered = asyncio.run(sb.snapshot(filter="statement", viewport_only=True, include_hrefs=True))
-	_, payload = page.evaluate.call_args.args
+	_, payload = page.evaluate.await_args_list[-2].args
 	assert payload["filter"] == "statement"
 	assert payload["viewportOnly"] is True
 	assert payload["includeHrefs"] is True

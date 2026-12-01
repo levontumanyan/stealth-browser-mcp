@@ -142,6 +142,7 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"- wait_for(selector='', text='', url_contains='', state='visible', timeout_ms=15000, tab=-1)\n"
 	"- wait_for_human(reason='...', url_contains='', url_not_contains='', selector='', timeout_s=180, poll_interval_s=1.5, notify=True, tab=-1)\n"
 	"- snapshot(selector='body', max_elements=80, tab=-1, include_shadow=True, include_iframes=True, include_hrefs=False, filter='', viewport_only=False, max_length=8000) — pass include_hrefs=True for link URLs\n"
+	"  Refs are stable per document (surviving nodes keep their eN) but sparse/non-positional: e3 may appear after e7. Re-snapshot after navigation or reload.\n"
 	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='')\n"
 	"- extract(container_selector, fields={k:'text:.sel'|'@attr .sel'|'html:.sel'}, limit=20, include_shadow=True, include_iframes=True, tab=-1, max_length=8000)\n"
 	"  For form/input values: extract('#form', fields={'price': '@value #priceInput', 'agree': '@checked #agree'}) — do NOT use evaluate_js.\n"
@@ -2535,6 +2536,12 @@ def _action_delta_suffix(page: Page, before_url: str, before_dialogs: int) -> st
 _SB_REF_SELECTOR_RE = re.compile(r'^\[data-sb-ref=["\']([^"\']+)["\']\]$')
 
 _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeIframes, includeHrefs, filter, viewportOnly }) => {
+	if (typeof window.__sbDocId !== 'string' || !window.__sbDocId) {
+		window.__sbDocId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+			? crypto.randomUUID()
+			: `sb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+	}
+	if (!Number.isFinite(window.__sbNextRef)) window.__sbNextRef = 0;
 	const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'META', 'LINK', 'HEAD', 'TITLE', 'TEMPLATE']);
 	const INTERACTIVE_SEL = 'button, input, select, textarea, a[href], summary, [role="button"], [role="link"], [role="combobox"], [role="option"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="switch"]';
 	const limit = Math.max(1, Number(maxElements) || 80);
@@ -2586,28 +2593,29 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		return filterRe ? filterRe.test(hay) : hay.toLowerCase().includes(filterLow);
 	};
 
-	const clearRefs = (root, visited) => {
+	const existingRefs = new Set();
+	const collectRefs = (root, visited) => {
 		if (!root || visited.has(root)) return;
 		visited.add(root);
 		try {
-			root.querySelectorAll('[data-sb-ref]').forEach((el) => el.removeAttribute('data-sb-ref'));
+			root.querySelectorAll('[data-sb-ref]').forEach((el) => existingRefs.add(el.getAttribute('data-sb-ref') || ''));
 		} catch (_) {}
 		let all = [];
 		try {
 			all = root.querySelectorAll ? root.querySelectorAll('*') : [];
 		} catch (_) {}
 		for (const el of all) {
-			if (el.shadowRoot) clearRefs(el.shadowRoot, visited);
+			if (el.shadowRoot) collectRefs(el.shadowRoot, visited);
 			const tn = (el.tagName || '').toUpperCase();
 			if (tn === 'IFRAME' || tn === 'FRAME') {
 				try {
-					if (el.contentDocument) clearRefs(el.contentDocument, visited);
+					if (el.contentDocument) collectRefs(el.contentDocument, visited);
 				} catch (_) {}
 			}
 		}
 	};
 
-	clearRefs(document, new Set());
+	collectRefs(document, new Set());
 
 	let startNode = document;
 	if (targetSelector && targetSelector !== 'body') {
@@ -2750,9 +2758,16 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 	};
 
 	const origin = (window.location && window.location.origin) || '';
+	const assignedRefs = new Set();
 	const items = collected.map(({ el, ctx }, i) => {
-		const ref = `e${i}`;
-		el.setAttribute('data-sb-ref', ref);
+		let ref = el.getAttribute('data-sb-ref') || '';
+		if (!ref || assignedRefs.has(ref)) {
+			do {
+				ref = `e${window.__sbNextRef++}`;
+			} while (existingRefs.has(ref) || assignedRefs.has(ref));
+			el.setAttribute('data-sb-ref', ref);
+		}
+		assignedRefs.add(ref);
 		const tag = (el.tagName || '').toLowerCase();
 		const selector = buildSelector(el, tag, ref, ctx);
 		const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
@@ -2808,7 +2823,14 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 			attrs: attrParts.join(' '),
 		};
 	});
-	return { totalMatched, totalCapped: totalMatched >= countCap, items };
+	return { totalMatched, totalCapped: totalMatched >= countCap, items, docId: window.__sbDocId, nextRef: window.__sbNextRef };
+}"""
+
+_SB_MIRROR_DOC_GLOBALS_JS = """({ docId, nextRef }) => {
+	if (!docId) return false;
+	window.__sbDocId = docId;
+	window.__sbNextRef = Number(nextRef) || 0;
+	return true;
 }"""
 
 _EXTRACT_JS = r"""({ containerSelector, fields, limit, includeShadow, includeIframes }) => {
@@ -3353,7 +3375,7 @@ async def snapshot(
 	max_length: int = _DEFAULT_OUTPUT_MAX_CHARS,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""List visible interactive elements with refs (e0, e1, ...) across DOM, Shadow DOM, and same-origin iframes. Use filter/viewport_only to narrow; include_hrefs=True to show link URLs."""
+	"""List visible interactive elements with refs (e0, e1, ...) across DOM, Shadow DOM, and same-origin iframes. Use filter/viewport_only to narrow; include_hrefs=True to show link URLs. Refs are stable for the document lifetime and reused across calls, so they are sparse and non-positional: do not assume e3 sits above e7. Reuse a ref only while its element survives; take a new snapshot after navigation or reload."""
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
@@ -3380,6 +3402,17 @@ async def snapshot(
 			elements = raw.get("items") or []
 			total_matched = int(raw.get("totalMatched", len(elements)))
 			total_capped = bool(raw.get("totalCapped", False))
+			try:
+				await asyncio.wait_for(
+					page.evaluate(
+						_SB_MIRROR_DOC_GLOBALS_JS,
+						{"docId": raw.get("docId"), "nextRef": raw.get("nextRef")},
+						isolated_context=False,
+					),
+					timeout=2.0,
+				)
+			except Exception:
+				pass
 		else:
 			elements = raw or []
 			total_matched = len(elements)
