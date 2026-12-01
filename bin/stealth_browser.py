@@ -136,6 +136,7 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"The browser runs headed in the background by default and never steals focus. Use wait_for_human() for interactive login/2FA/CAPTCHA — it only sends a macOS notification naming the tab; never call set_headless() unless the user asks.\n"
 	"Use this cheat-sheet instead of reading individual tool schemas; prefer snapshot(filter=...)/extract()/batch() over evaluate_js(). tab=-1 targets active tab (or index / stable 'tN').\n"
 	"On repeat snapshots of the same page after clicks/filters/typing, call snapshot(diff=True) to get only [+]/[~]/[-] changes; it falls back to a full snapshot after navigation, reload, scope change, or a large rewrite.\n"
+	"The delta cache is per client session: take the baseline snapshot and all diff/snap_diff calls in the same session; a fresh session legitimately falls back with 'diff fallback: no prior snapshot'.\n"
 	"Always call wait_for_human() (not set_headless churn) whenever a flow hits login/2FA/CAPTCHA/MFA.\n"
 	"- status() | new_tab(url='about:blank', block_media=None) | switch_tab(tab=0) | close_tab(tab=-1)\n"
 	"  For tab URLs/titles: call status() — it lists every open tab's title and URL as [index | id | name] in one call; do NOT evaluate_js location.href/document.title.\n"
