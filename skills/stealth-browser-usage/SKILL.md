@@ -13,6 +13,12 @@ The server delivers a tool cheat-sheet as its `instructions` and via `instructio
 - The daemon is shared with sibling agents and parent sessions. Do not call `close_browser` or `restart_browser` unless the user explicitly asks.
 - Keep work in an owned tab: `new_tab` → pin every call to its returned `tab_id` → `close_tab` only that tab.
 
+## Ref Lifetime
+
+- `snapshot()` assigns `data-sb-ref` values (`e0`, `e1`, ...) that persist for the document lifetime: surviving elements keep the same ref across calls, filter/selector changes, and SPA route changes. Newly inserted elements get fresh, monotonic refs.
+- Refs are sparse and non-positional. An element first seen under a narrow `filter` or `viewport_only` scope may have a high number; document order of rows does not imply ref order. Never infer DOM position from `eN`.
+- Navigation and reload destroy the document, so refs reset; take a fresh snapshot after either. `window.__sbDocId` holds the per-document nonce used to detect that reset.
+
 ## When To Delegate
 
 - Multi-step portal navigation, scraping, paginated reads, and forms go to the `stealth-browser-subagent` skill, so verbose snapshots and DOM payloads stay out of parent context.

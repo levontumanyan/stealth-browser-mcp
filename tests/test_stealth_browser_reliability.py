@@ -56,12 +56,13 @@ def test_nav_retry_snapshot_extract_state_and_get_content(monkeypatch):
 		side_effect=[
 			nav_err,
 			{"totalMatched": 1, "items": [{"index": 0, "ref": "e0", "tag": "button", "selector": "#go", "text": "Go"}]},
+			None,
 		]
 	)
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page))
 	out_snap = asyncio.run(sb.snapshot())
 	assert "[e0] <button> #go \"Go\"" in out_snap
-	assert page.evaluate.await_count == 2
+	assert page.evaluate.await_count == 3
 	page.wait_for_load_state.assert_awaited_once()
 
 	page2 = _NavPage()
