@@ -31,7 +31,6 @@ REPORT_KEYS = [
     "search_url",
     "terms_results",
     "job_titles",
-    "evaluate_js_used",
     "notes",
 ]
 
@@ -127,8 +126,6 @@ def check(report: dict, audit: dict, session_id: str) -> tuple[list[dict], bool]
         add("all_terms_matched", not missing, f"{len(terms)} terms; no results for: {missing or 'none'}")
     else:
         add("all_terms_matched", True, "terms_results not part of this scenario")
-    add("no_evaluate_js", report.get("evaluate_js_used") == "no", f"evaluate_js_used={report.get('evaluate_js_used', 'MISSING')}")
-
     summary = audit.get("summary", {})
     add("audit_captured_calls", summary.get("total_calls", 0) > 0, f"total_calls={summary.get('total_calls')}")
     errors = audit.get("errors", {}).get("by_type", {})

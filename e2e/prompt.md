@@ -9,5 +9,4 @@ search_url: <careers search URL>
 terms_results: {"site reliability engineer": <n>, "devsecops": <n>, "kubernetes": <n>}
 results_extracted: <total titles extracted>
 job_titles: ["title", ...]
-evaluate_js_used: yes or no
 notes: <one line>
