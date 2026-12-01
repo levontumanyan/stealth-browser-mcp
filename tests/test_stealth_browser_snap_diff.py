@@ -1,0 +1,203 @@
+import asyncio
+import importlib.machinery
+import importlib.util
+import inspect
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+
+def _load_module(name: str, script: str):
+	path = Path(__file__).resolve().parent.parent / "bin" / script
+	loader = importlib.machinery.SourceFileLoader(name, str(path))
+	spec = importlib.util.spec_from_loader(loader.name, loader)
+	mod = importlib.util.module_from_spec(spec)
+	loader.exec_module(mod)
+	return mod
+
+
+sb = _load_module("stealth_browser_snap_diff_mod", "stealth-browser")
+sba = _load_module("stealth_browser_audit_snap_diff_mod", "stealth-browser-audit")
+
+
+class FakeLocator:
+	def __init__(self):
+		self.click = AsyncMock()
+		self.fill = AsyncMock()
+		self.type = AsyncMock()
+		self.press = AsyncMock()
+		self.evaluate = AsyncMock(return_value=True)
+
+	@property
+	def first(self):
+		return self
+
+	async def count(self) -> int:
+		return 1
+
+	async def is_visible(self) -> bool:
+		return True
+
+
+class FakePage:
+	def __init__(self, url: str = "https://example.test/app"):
+		self.url = url
+		self.evaluate = AsyncMock(return_value=[])
+		self._locators: dict[str, FakeLocator] = {}
+		self.keyboard = MagicMock()
+		self.keyboard.press = AsyncMock()
+
+	def locator(self, selector: str) -> FakeLocator:
+		if selector not in self._locators:
+			self._locators[selector] = FakeLocator()
+		return self._locators[selector]
+
+	async def title(self) -> str:
+		return "Example"
+
+
+@pytest.fixture
+def patch_page(monkeypatch):
+	def _install(page: FakePage):
+		monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page))
+		return page
+	return _install
+
+
+def test_signatures_default_to_false_and_cheatsheet_documents_snap_diff():
+	for tool in (sb.click, sb.type, sb.batch):
+		param = inspect.signature(tool).parameters["snap_diff"]
+		assert param.default is False
+	assert "snap_diff=False" in sb.STEALTH_BROWSER_CHEATSHEET
+	assert "snap_diff" in Path("skills/stealth-browser-usage/SKILL.md").read_text(encoding="utf-8")
+
+
+def test_click_without_snap_diff_is_byte_identical(patch_page, monkeypatch):
+	page = patch_page(FakePage())
+	helper = AsyncMock(side_effect=AssertionError("helper must not run"))
+	monkeypatch.setattr(sb, "_snapshot_delta_for_action", helper)
+
+	out = asyncio.run(sb.click(selector="#save"))
+
+	assert out == "Clicked element matching '#save' on https://example.test/app"
+	helper.assert_not_awaited()
+
+
+def test_click_appends_one_delta_and_passes_client_key_and_tab(patch_page, monkeypatch):
+	page = patch_page(FakePage())
+	calls = []
+
+	async def fake_delta(_page, *, client_key, tab):
+		calls.append((client_key, tab))
+		return "[+] e3 <button> \"Save\""
+
+	monkeypatch.setattr(sb, "_snapshot_delta_for_action", fake_delta)
+
+	out = asyncio.run(sb.click(selector="#save", tab=2, snap_diff=True))
+
+	assert out == (
+		"Clicked element matching '#save' on https://example.test/app"
+		"\n[snap_diff]\n[+] e3 <button> \"Save\""
+	)
+	assert calls == [("default", 2)]
+	assert out.count("[snap_diff]") == 1
+
+
+def test_click_skip_note_never_dumps_full_tree(patch_page, monkeypatch):
+	patch_page(FakePage())
+	monkeypatch.setattr(sb, "_snapshot_delta_for_action", AsyncMock(return_value=None))
+
+	out = asyncio.run(sb.click(selector="#save", snap_diff=True))
+
+	assert out.endswith("\n" + sb._SNAP_DIFF_SKIP_NOTE)
+	assert "[e0]" not in out
+	assert "Snapshot " not in out
+
+
+def test_type_appends_delta_once_with_and_without_enter(patch_page, monkeypatch):
+	patch_page(FakePage())
+	helper = AsyncMock(return_value="[~] e1 <input> \"name\"")
+	monkeypatch.setattr(sb, "_snapshot_delta_for_action", helper)
+
+	plain = asyncio.run(sb.type(selector="#email", text="a@b.test", snap_diff=True))
+	with_enter = asyncio.run(sb.type(selector="#email", text="a@b.test", press_enter=True, snap_diff=True))
+
+	assert plain == "Typed text into '#email'\n[snap_diff]\n[~] e1 <input> \"name\""
+	assert with_enter == "Typed text into '#email' and pressed Enter\n[snap_diff]\n[~] e1 <input> \"name\""
+	assert helper.await_count == 2
+
+
+def test_batch_emits_one_combined_delta_after_final_step(patch_page, monkeypatch):
+	patch_page(FakePage())
+	helper = AsyncMock(return_value="[+] e4 <button> \"Done\"\n[~] e1 <input> \"email\"")
+	monkeypatch.setattr(sb, "_snapshot_delta_for_action", helper)
+
+	out = asyncio.run(sb.batch([
+		{"action": "click", "selector": "#open"},
+		{"action": "type", "selector": "#email", "text": "x@y.test"},
+		{"action": "sleep", "ms": 1},
+	], tab="tA", snap_diff=True))
+
+	assert helper.await_count == 1
+	assert out.count("[snap_diff]") == 1
+	assert out.startswith("Batch completed (3 steps")
+	assert "[2] sleep 1ms: OK\n[snap_diff]\n[+] e4" in out
+	assert helper.await_args.kwargs == {"client_key": "default", "tab": "tA"}
+
+
+def test_settle_runs_only_for_snap_diff(patch_page, monkeypatch):
+	patch_page(FakePage())
+	settle = AsyncMock()
+	monkeypatch.setattr(sb, "_settle_for_snap_diff", settle)
+	monkeypatch.setattr(sb, "_snapshot_delta_for_action", AsyncMock(return_value="no changes"))
+
+	asyncio.run(sb.click(selector="#save"))
+	assert settle.await_count == 0
+
+	asyncio.run(sb.click(selector="#save", snap_diff=True))
+	assert settle.await_count == 1
+
+
+def test_audit_counts_only_snap_diff_calls_and_avg_output_chars():
+	diff_body = "Clicked\n[snap_diff]\n[+] e3 <button>"
+	plain_body = "Clicked"
+	diff_ev = sba._extract_call_event("click", {"selector": "#a", "snap_diff": True}, diff_body, False, None)
+	plain_ev = sba._extract_call_event("click", {"selector": "#a"}, plain_body, False, None)
+	assert diff_ev.get("sd") == 1
+	assert "sd" not in plain_ev
+
+	collector = sba.AuditCollector(None, [], [], 20.0, 2, use_cache=False)
+	state = sba._new_sess_state()
+	collector._apply_call_event("opencode", "ses1", "title", diff_ev, state)
+	collector._apply_call_event("opencode", "ses1", "title", plain_ev, state)
+	collector._finalize_session("opencode", "ses1", "title", state, "")
+
+	snap = collector.build_snapshot(None, "all")
+	assert snap["summary"]["snap_diff_calls"] == 1
+	assert snap["summary"]["snap_diff_total_output_chars"] == len(diff_body)
+	assert snap["summary"]["snap_diff_avg_output_chars"] == float(len(diff_body))
+	assert snap["tools"]["click"]["snap_diff_calls"] == 1
+	assert snap["tools"]["click"]["snap_diff_avg_chars"] == float(len(diff_body))
+	assert snap["sessions"][0]["snap_diff_calls"] == 1
+	assert snap["sessions"][0]["snap_diff_chars"] == len(diff_body)
+
+
+def test_audit_snap_diff_metrics_exclude_snapshot_diff_calls():
+	snapshot_body = "Snapshot diff http://example.test (2ms, +1/~0/-0 of 3):\n[+] e3 <button>"
+	snapshot_ev = sba._extract_call_event("snapshot", {"diff": True}, snapshot_body, False, None)
+	click_ev = sba._extract_call_event("click", {"snap_diff": True}, "Clicked\n[snap_diff]\n[+] e3", False, None)
+	assert snapshot_ev.get("sd") == 1
+	assert click_ev.get("sd") == 1
+
+	collector = sba.AuditCollector(None, [], [], 20.0, 2, use_cache=False)
+	state = sba._new_sess_state()
+	collector._apply_call_event("opencode", "ses2", "title", snapshot_ev, state)
+	collector._apply_call_event("opencode", "ses2", "title", click_ev, state)
+	collector._finalize_session("opencode", "ses2", "title", state, "")
+
+	snap = collector.build_snapshot(None, "all")
+	assert snap["summary"]["snap_diff_calls"] == 1
+	assert snap["summary"]["snapshot_diff_calls"] == 1
+	assert snap["tools"]["snapshot"]["snap_diff_calls"] == 0
+	assert snap["tools"]["click"]["snap_diff_calls"] == 1

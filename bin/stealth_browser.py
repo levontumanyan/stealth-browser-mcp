@@ -148,10 +148,11 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='')\n"
 	"- extract(container_selector, fields={k:'text:.sel'|'@attr .sel'|'html:.sel'}, limit=20, include_shadow=True, include_iframes=True, tab=-1, max_length=8000)\n"
 	"  For form/input values: extract('#form', fields={'price': '@value #priceInput', 'agree': '@checked #agree'}) — do NOT use evaluate_js.\n"
-	"- click(selector='', ref='', text='', force=False, tab=-1, timeout_ms=5000)\n"
-	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='')\n"
+	"- click(selector='', ref='', text='', force=False, tab=-1, timeout_ms=5000, snap_diff=False)\n"
+	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='', snap_diff=False)\n"
 	"- press_key(key, tab=-1) | scroll(direction='down', amount=600, tab=-1) | screenshot(save_path='', tab=-1, full_page=False, selector='', ref='', annotate=False)\n"
-	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1)\n"
+	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1, snap_diff=False)\n"
+	"  After a state-changing action on a page you already snapshotted, prefer snap_diff=True over a separate snapshot(diff=True) follow-up: it appends only the delta ([+]/[~]/[-] or 'no changes') in the same round trip. batch emits one combined delta after its last step. Off by default; skipped with a short note when no usable prior snapshot exists.\n"
 	"- evaluate_js(expression='', tab=-1, timeout_ms=15000, script='', max_length=8000, main_world=False)\n"
 	"- fetch(url, method='GET', headers=None, body=None, response_type='auto', tab=-1, timeout_ms=15000, save_path='', max_length=8000)\n"
 	"- state(framework='auto', selector='', tab=-1, max_length=8000) | set_media(enable_media=True, tab=-1) | set_animations(enabled=False, persist=True)\n"
@@ -2539,6 +2540,35 @@ def _action_delta_suffix(page: Page, before_url: str, before_dialogs: int) -> st
 	return f" | {'; '.join(notes)}" if notes else ""
 
 
+_SNAP_DIFF_SETTLE_JS = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
+_SNAP_DIFF_SKIP_NOTE = "[snap_diff: skipped (no cached snapshot or unstable page)]"
+
+
+async def _snapshot_delta_for_action(page: Page, *, client_key: str, tab: Union[int, str]) -> Optional[str]:
+	"""#33 integration seam: action-combined delta without full-snapshot fallbacks."""
+	return await capture_snapshot_diff(
+		page,
+		client_key=client_key,
+		tab_id=snapshot_tab_id(page),
+		fallback_to_full=False,
+	)
+
+
+async def _settle_for_snap_diff(page: Page) -> None:
+	try:
+		await asyncio.wait_for(page.evaluate(_SNAP_DIFF_SETTLE_JS), timeout=0.5)
+	except Exception:
+		pass
+
+
+async def _snap_diff_suffix(page: Page, ctx: Optional[Context], tab: Union[int, str]) -> str:
+	await _settle_for_snap_diff(page)
+	delta = await _snapshot_delta_for_action(page, client_key=_session_key(ctx), tab=tab)
+	if not delta:
+		return "\n" + _SNAP_DIFF_SKIP_NOTE
+	return "\n[snap_diff]\n" + delta
+
+
 _SB_REF_SELECTOR_RE = re.compile(r'^\[data-sb-ref=["\']([^"\']+)["\']\]$')
 
 _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeIframes, includeHrefs, filter, viewportOnly }) => {
@@ -3484,9 +3514,10 @@ async def capture_snapshot_diff(
 	max_length: int = _DEFAULT_OUTPUT_MAX_CHARS,
 	action_note: str = "",
 	diff: bool = True,
+	fallback_to_full: bool = True,
 	started_at: Optional[float] = None,
-) -> str:
-	"""Capture a snapshot, cache it per (client_key, tab_id), and emit a ref-keyed delta when diff=True."""
+) -> Optional[str]:
+	"""Capture a snapshot, cache it per (client_key, tab_id), and emit a ref-keyed delta when diff=True. fallback_to_full=False returns None instead of a full snapshot on fallback."""
 	started = started_at if started_at is not None else time.perf_counter()
 	key = snapshot_cache_key(client_key, tab_id or snapshot_tab_id(page))
 	scope = snapshot_scope(selector, filter, viewport_only, include_shadow, include_iframes, include_hrefs, max_elements)
@@ -3557,6 +3588,8 @@ async def capture_snapshot_diff(
 		delta = compute_snapshot_delta(cached, current, include_hrefs=include_hrefs)
 		reason = snapshot_diff_fallback_reason(cached, current, delta)
 		if reason is not None:
+			if not fallback_to_full:
+				return None
 			return prefix + _render_snapshot_output(
 				elements,
 				url_str,
@@ -3758,9 +3791,10 @@ async def snapshot(
 async def batch(
 	actions: list[dict],
 	tab: Union[int, str] = -1,
+	snap_diff: bool = False,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, press, wait_for, sleep, evaluate (fields: selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms)."""
+	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, press, wait_for, sleep, evaluate (fields: selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms). Set snap_diff=True to append one combined snapshot delta after the last step."""
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
@@ -3883,7 +3917,10 @@ async def batch(
 		elapsed = int((time.perf_counter() - t0) * 1000)
 		delta = _action_delta_suffix(page, before_url, before_dialogs)
 		out = f"Batch completed ({len(results)} steps in {elapsed}ms) on {page.url}{delta}:\n" + "\n".join(results)
-		return _truncate_text(out, _BATCH_TOTAL_MAX_CHARS)
+		out = _truncate_text(out, _BATCH_TOTAL_MAX_CHARS)
+		if snap_diff:
+			out += await _snap_diff_suffix(page, ctx, tab)
+		return out
 	except Exception as exc:
 		elapsed = int((time.perf_counter() - t0) * 1000)
 		completed = len(results) if "results" in locals() else 0
@@ -4151,9 +4188,10 @@ async def click(
 	force: bool = False,
 	tab: Union[int, str] = -1,
 	timeout_ms: int = 5000,
+	snap_diff: bool = False,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Click an element by CSS selector, snapshot ref ('e12' or '@e12'), or visible text. Set force=True to bypass pointer-interception overlays."""
+	"""Click an element by CSS selector, snapshot ref ('e12' or '@e12'), or visible text. Set force=True to bypass pointer-interception overlays; snap_diff=True appends an inline snapshot delta."""
 	sel_clean = (selector or "").strip()
 	ref_clean = _normalize_ref(ref)
 	if not (sel_clean or ref_clean or text):
@@ -4174,7 +4212,10 @@ async def click(
 		)
 		force_tag = " (force)" if force else (" (js-dispatched after overlay interception)" if overlay_fallback else "")
 		delta = _action_delta_suffix(page, before_url, before_dialogs)
-		return f"Clicked element matching {label}{force_tag} on {page.url}{delta}"
+		result = f"Clicked element matching {label}{force_tag} on {page.url}{delta}"
+		if snap_diff:
+			result += await _snap_diff_suffix(page, ctx, tab)
+		return result
 	except Exception as exc:
 		return f"Error clicking element {label}: {_format_playwright_error(exc)}"
 
@@ -4189,9 +4230,10 @@ async def type(
 	tab: Union[int, str] = -1,
 	timeout_ms: int = 5000,
 	ref: str = "",
+	snap_diff: bool = False,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Type text into an input/textarea by CSS selector or snapshot ref ('e3' or '@e3')."""
+	"""Type text into an input/textarea by CSS selector or snapshot ref ('e3' or '@e3'). snap_diff=True appends an inline snapshot delta."""
 	sel_clean = (selector or "").strip()
 	ref_clean = _normalize_ref(ref)
 	if not (sel_clean or ref_clean):
@@ -4221,9 +4263,10 @@ async def type(
 				raise
 
 		delta = _action_delta_suffix(page, before_url, before_dialogs)
-		if press_enter:
-			return f"Typed text into {label} and pressed Enter{delta}"
-		return f"Typed text into {label}{delta}"
+		result = f"Typed text into {label} and pressed Enter{delta}" if press_enter else f"Typed text into {label}{delta}"
+		if snap_diff:
+			result += await _snap_diff_suffix(page, ctx, tab)
+		return result
 	except Exception as exc:
 		return f"Error typing into {label}: {_format_playwright_error(exc)}"
 
