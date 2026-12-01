@@ -3,3 +3,5 @@
 __pycache__/
 *.py[cod]
 .venv/
+e2e/runs/
+e2e/baseline.json
