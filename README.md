@@ -143,3 +143,18 @@ Register the directory with your harness instead of copying files (replace `<che
 - **Google Antigravity (`agy`)**: add `{ "path": "<checkout>/skills" }` to the `entries` of `~/.gemini/config/skills.json`.
 
 Tool signatures and universal rules need no harness registration: the MCP server serves them as `instructions` and exposes them as the `instructions://cheatsheet` resource for any client that reads them.
+
+# Similar Projects
+
+Other notable browser tools for AI agents, and how `stealth-browser-mcp` differs (Patchright stealth Chromium, macOS background-headed launch via `open -g` so it never steals focus, shared UDS daemon with per-client tab ownership, `wait_for_human` handoff, and transcript-driven auditing):
+
+| Project | Interface | Core Focus |
+| :--- | :--- | :--- |
+| [microsoft/playwright-mcp](https://github.com/microsoft/playwright-mcp) | MCP | Official Playwright MCP server with structured accessibility snapshots and cross-browser support. |
+| [microsoft/playwright-cli](https://github.com/microsoft/playwright-cli) | CLI + Skill | Token-efficient CLI companion to Playwright MCP that writes YAML snapshots/logs to disk to avoid MCP schema and output bloat. |
+| [ChromeDevTools/chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) | MCP | Official Chrome DevTools MCP server focused on CDP debugging, console/network inspection, and performance profiling. |
+| [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser) | Rust CLI daemon | Fast CLI-first Chromium automation with compact interactive snapshots (`-i`/`-c`), short `@eN` refs, and zero MCP schema overhead. |
+| [pinchtab/pinchtab](https://github.com/pinchtab/pinchtab) | Go HTTP/CLI daemon | Multi-instance Chrome orchestrator over CDP with stealth injection, persistent profiles, readability `/text`, and `--snap-diff` delta snapshots. |
+| [lightpanda-io/browser](https://github.com/lightpanda-io/browser) | Zig browser / CDP / MCP | Lightweight headless browser built from scratch in Zig (no rendering engine) for fast scraping and Markdown/JSON-LD extraction. |
+| [browser-use/browser-use](https://github.com/browser-use/browser-use) | Python/TS agent framework | Autonomous browser-agent loop that delegates whole multi-step web tasks out of the primary coding agent's context. |
+| [browserbase/stagehand](https://github.com/browserbase/stagehand) | TypeScript SDK | Semantic Playwright wrapper (`act()`, `extract()`, `observe()`) with self-healing locators for app-level browser automation. |
