@@ -96,6 +96,7 @@ import urllib.request
 import weakref
 import zipfile
 from collections import deque
+from dataclasses import dataclass
 from typing import Union
 from urllib.parse import urlparse
 from mcp.server.mcpserver import Context, MCPServer
@@ -134,6 +135,7 @@ async def _lifespan(_app):
 STEALTH_BROWSER_CHEATSHEET = (
 	"The browser runs headed in the background by default and never steals focus. Use wait_for_human() for interactive login/2FA/CAPTCHA — it only sends a macOS notification naming the tab; never call set_headless() unless the user asks.\n"
 	"Use this cheat-sheet instead of reading individual tool schemas; prefer snapshot(filter=...)/extract()/batch() over evaluate_js(). tab=-1 targets active tab (or index / stable 'tN').\n"
+	"On repeat snapshots of the same page after clicks/filters/typing, call snapshot(diff=True) to get only [+]/[~]/[-] changes; it falls back to a full snapshot after navigation, reload, scope change, or a large rewrite.\n"
 	"Always call wait_for_human() (not set_headless churn) whenever a flow hits login/2FA/CAPTCHA/MFA.\n"
 	"- status() | new_tab(url='about:blank', block_media=None) | switch_tab(tab=0) | close_tab(tab=-1)\n"
 	"  For tab URLs/titles: call status() — it lists every open tab's title and URL as [index | id | name] in one call; do NOT evaluate_js location.href/document.title.\n"
@@ -141,7 +143,7 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"- navigate(url, block_media=None, new_tab=False, tab=-1, timeout_ms=30000, wait_until='domcontentloaded')\n"
 	"- wait_for(selector='', text='', url_contains='', state='visible', timeout_ms=15000, tab=-1)\n"
 	"- wait_for_human(reason='...', url_contains='', url_not_contains='', selector='', timeout_s=180, poll_interval_s=1.5, notify=True, tab=-1)\n"
-	"- snapshot(selector='body', max_elements=80, tab=-1, include_shadow=True, include_iframes=True, include_hrefs=False, filter='', viewport_only=False, max_length=8000) — pass include_hrefs=True for link URLs\n"
+	"- snapshot(selector='body', max_elements=80, tab=-1, include_shadow=True, include_iframes=True, include_hrefs=False, filter='', viewport_only=False, max_length=8000, diff=False) — pass include_hrefs=True for link URLs; diff=True for a delta against the last snapshot on this tab\n"
 	"  Refs are stable per document (surviving nodes keep their eN) but sparse/non-positional: e3 may appear after e7. Re-snapshot after navigation or reload.\n"
 	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='')\n"
 	"- extract(container_selector, fields={k:'text:.sel'|'@attr .sel'|'html:.sel'}, limit=20, include_shadow=True, include_iframes=True, tab=-1, max_length=8000)\n"
@@ -1065,6 +1067,7 @@ class BrowserSessionManager:
 		fin = self._client_finalizers.pop(client_key, None)
 		if fin is not None:
 			fin.detach()
+		snapshot_cache_clear(client_key=client_key)
 
 	def get_active_page_for(self, client_key: str = "default") -> Optional[Page]:
 		page = self._active_pages.get(client_key)
@@ -1149,6 +1152,7 @@ class BrowserSessionManager:
 			self._active_pages.clear()
 			self._page_to_id.clear()
 			self._id_to_page.clear()
+			snapshot_cache_clear()
 			if self._playwright is not None:
 				try:
 					await asyncio.wait_for(self._playwright.stop(), timeout=PLAYWRIGHT_STOP_TIMEOUT_S)
@@ -1497,6 +1501,8 @@ class BrowserSessionManager:
 
 	def _unregister_page(self, page: Page) -> None:
 		tab_id = self._page_to_id.pop(page, None)
+		if tab_id is not None:
+			snapshot_cache_clear(tab_id=tab_id)
 		if tab_id is not None and self._id_to_page.get(tab_id) is page:
 			self._id_to_page.pop(tab_id, None)
 		for k, p in list(self._active_pages.items()):
@@ -3236,6 +3242,354 @@ def _format_snapshot_row(el: dict, fallback_idx: int, include_hrefs: bool = Fals
 	return " ".join(parts)
 
 
+@dataclass(frozen=True)
+class SnapshotEntry:
+	ref: str
+	tag: str
+	selector: str
+	text: str
+	href: str
+	attrs: str
+
+	def row(self, include_hrefs: bool = False) -> str:
+		return _format_snapshot_row(
+			{
+				"ref": self.ref,
+				"tag": self.tag,
+				"selector": self.selector,
+				"text": self.text,
+				"href": self.href,
+				"attrs": self.attrs,
+			},
+			0,
+			include_hrefs=include_hrefs,
+		)
+
+
+@dataclass
+class CachedSnapshot:
+	url: str
+	doc_id: Optional[str]
+	scope: tuple
+	entries: dict[str, SnapshotEntry]
+
+
+@dataclass
+class SnapshotDelta:
+	lines: list[str]
+	added: int
+	changed: int
+	removed: int
+	unchanged: int
+	chars: int
+	full_chars: int
+
+
+_SNAPSHOT_DIFF_CACHE: collections.OrderedDict[tuple[str, str], CachedSnapshot] = collections.OrderedDict()
+_SNAPSHOT_DIFF_CACHE_MAX = 256
+_SNAPSHOT_DIFF_MAX_RATIO = 0.70
+_SNAPSHOT_DIFF_MIN_CHARS = 240
+_SNAPSHOT_DOC_ID_JS = "() => { try { const v = window.__sbDocId; return v == null ? null : String(v); } catch (_) { return null; } }"
+
+
+def snapshot_tab_id(page: Page) -> str:
+	try:
+		return session.get_tab_id(page)
+	except Exception:
+		return f"p{id(page):x}"
+
+
+def snapshot_cache_key(client_key: str, tab_id: str) -> tuple[str, str]:
+	return (str(client_key), str(tab_id))
+
+
+def snapshot_scope(
+	selector: str,
+	filter: str,
+	viewport_only: bool,
+	include_shadow: bool,
+	include_iframes: bool,
+	include_hrefs: bool,
+	max_elements: int,
+) -> tuple:
+	return (
+		str(selector),
+		str(filter),
+		bool(viewport_only),
+		bool(include_shadow),
+		bool(include_iframes),
+		bool(include_hrefs),
+		int(max_elements),
+	)
+
+
+def normalize_snapshot_entries(elements: list[dict]) -> dict[str, SnapshotEntry]:
+	entries: dict[str, SnapshotEntry] = {}
+	for idx, el in enumerate(elements):
+		ref = str(el.get("ref") or f"e{el.get('index', idx)}")
+		entries[ref] = SnapshotEntry(
+			ref=ref,
+			tag=str(el.get("tag") or ""),
+			selector=str(el.get("selector") or ""),
+			text=" ".join(str(el.get("text") or "").split()),
+			href=" ".join(str(el.get("href") or "").split()),
+			attrs=" ".join(str(el.get("attrs") or "").split()),
+		)
+	return entries
+
+
+def snapshot_cache_get(key: tuple[str, str]) -> Optional[CachedSnapshot]:
+	entry = _SNAPSHOT_DIFF_CACHE.get(key)
+	if entry is not None:
+		_SNAPSHOT_DIFF_CACHE.move_to_end(key)
+	return entry
+
+
+def snapshot_cache_put(key: tuple[str, str], entry: CachedSnapshot) -> None:
+	_SNAPSHOT_DIFF_CACHE[key] = entry
+	_SNAPSHOT_DIFF_CACHE.move_to_end(key)
+	while len(_SNAPSHOT_DIFF_CACHE) > _SNAPSHOT_DIFF_CACHE_MAX:
+		_SNAPSHOT_DIFF_CACHE.popitem(last=False)
+
+
+def snapshot_cache_clear(
+	*,
+	client_key: Optional[str] = None,
+	tab_id: Optional[str] = None,
+) -> int:
+	keys = [
+		key for key in _SNAPSHOT_DIFF_CACHE
+		if (client_key is None or key[0] == client_key) and (tab_id is None or key[1] == tab_id)
+	]
+	for key in keys:
+		_SNAPSHOT_DIFF_CACHE.pop(key, None)
+	return len(keys)
+
+
+def compute_snapshot_delta(
+	previous: Optional[CachedSnapshot],
+	current: CachedSnapshot,
+	*,
+	include_hrefs: bool = False,
+) -> SnapshotDelta:
+	prev = previous.entries if previous is not None else {}
+	cur = current.entries
+	added = [ref for ref in cur if ref not in prev]
+	changed = [ref for ref in cur if ref in prev and cur[ref] != prev[ref]]
+	removed = [ref for ref in prev if ref not in cur]
+	lines = [f"[+] {cur[ref].row(include_hrefs)}" for ref in added]
+	lines.extend(f"[~] {cur[ref].row(include_hrefs)}" for ref in changed)
+	if removed:
+		summary = ", ".join(removed)
+		if len(summary) > 200:
+			summary = ", ".join(removed[:20]) + f" (+{len(removed) - 20} more)"
+		lines.append(f"[-] {summary}")
+	full_chars = sum(len(entry.row(include_hrefs)) + 1 for entry in cur.values())
+	return SnapshotDelta(
+		lines=lines,
+		added=len(added),
+		changed=len(changed),
+		removed=len(removed),
+		unchanged=len(cur) - len(added) - len(changed),
+		chars=sum(len(line) + 1 for line in lines),
+		full_chars=full_chars,
+	)
+
+
+def snapshot_diff_fallback_reason(
+	previous: Optional[CachedSnapshot],
+	current: CachedSnapshot,
+	delta: SnapshotDelta,
+) -> Optional[str]:
+	if previous is None:
+		return "no prior snapshot"
+	if previous.url != current.url:
+		return "url changed"
+	if previous.doc_id and current.doc_id and previous.doc_id != current.doc_id:
+		return "document changed"
+	if previous.scope != current.scope:
+		return "scope changed"
+	if delta.chars > max(_SNAPSHOT_DIFF_MIN_CHARS, delta.full_chars * _SNAPSHOT_DIFF_MAX_RATIO):
+		return "delta too large"
+	return None
+
+
+async def _read_snapshot_doc_id(page: Page) -> Optional[str]:
+	for isolated in (False, True):
+		try:
+			value = await asyncio.wait_for(
+				page.evaluate(_SNAPSHOT_DOC_ID_JS, isolated_context=isolated),
+				timeout=1.0,
+			)
+			if value is not None:
+				return str(value)
+		except Exception:
+			pass
+	return None
+
+
+def _render_snapshot_output(
+	elements: list[dict],
+	url_str: str,
+	elapsed_ms: int,
+	total_matched: int,
+	total_capped: bool,
+	include_hrefs: bool,
+	max_length: int,
+	note: str = "",
+	filter_str: str = "",
+) -> str:
+	if not elements:
+		filter_note = f" matching '{filter_str}'" if filter_str else ""
+		return f"No interactive elements found{filter_note} on {url_str} ({elapsed_ms}ms){note}"
+
+	rows = [_format_snapshot_row(el, idx, include_hrefs=include_hrefs) for idx, el in enumerate(elements)]
+	total_label = f"{total_matched}+" if total_capped else str(total_matched)
+	footer = "... [narrow with selector=, filter=, or viewport_only=True]"
+
+	if max_length > 0:
+		kept: list[str] = []
+		header_reserve = len(f"Snapshot {url_str} ({elapsed_ms}ms, showing {len(rows)} of {total_label} items):") + len(footer) + 2
+		budget = max(120, max_length - header_reserve)
+		cur = 0
+		for row in rows:
+			if kept and cur + len(row) + 1 > budget:
+				break
+			kept.append(row)
+			cur += len(row) + 1
+		rows = kept
+
+	shown = len(rows)
+	is_partial = shown < total_matched or total_capped
+	count_str = f"showing {shown} of {total_label} items" if is_partial else f"{shown} items"
+	header = f"Snapshot {url_str} ({elapsed_ms}ms{note}, {count_str}):"
+	lines = [header] + rows
+	if is_partial:
+		lines.append(footer)
+	return "\n".join(lines)
+
+
+async def capture_snapshot_diff(
+	page: Page,
+	*,
+	client_key: str = "default",
+	tab_id: Optional[str] = None,
+	selector: str = "body",
+	max_elements: int = 80,
+	include_shadow: bool = True,
+	include_iframes: bool = True,
+	include_hrefs: bool = False,
+	filter: str = "",
+	viewport_only: bool = False,
+	max_length: int = _DEFAULT_OUTPUT_MAX_CHARS,
+	action_note: str = "",
+	diff: bool = True,
+	started_at: Optional[float] = None,
+) -> str:
+	"""Capture a snapshot, cache it per (client_key, tab_id), and emit a ref-keyed delta when diff=True."""
+	started = started_at if started_at is not None else time.perf_counter()
+	key = snapshot_cache_key(client_key, tab_id or snapshot_tab_id(page))
+	scope = snapshot_scope(selector, filter, viewport_only, include_shadow, include_iframes, include_hrefs, max_elements)
+	cached = snapshot_cache_get(key)
+	try:
+		try:
+			raw = await _evaluate_with_nav_retry(
+				page,
+				_SNAPSHOT_JS,
+				{
+					"targetSelector": selector,
+					"maxElements": max_elements,
+					"includeShadow": include_shadow,
+					"includeIframes": include_iframes,
+					"includeHrefs": include_hrefs,
+					"filter": filter,
+					"viewportOnly": viewport_only,
+				},
+				timeout=10.0,
+			)
+		except asyncio.TimeoutError:
+			return "Error capturing snapshot: Timed out after 10000ms"
+
+		if isinstance(raw, dict):
+			elements = raw.get("items") or []
+			total_matched = int(raw.get("totalMatched", len(elements)))
+			total_capped = bool(raw.get("totalCapped", False))
+			try:
+				await asyncio.wait_for(
+					page.evaluate(
+						_SB_MIRROR_DOC_GLOBALS_JS,
+						{"docId": raw.get("docId"), "nextRef": raw.get("nextRef")},
+						isolated_context=False,
+					),
+					timeout=2.0,
+				)
+			except Exception:
+				pass
+		else:
+			elements = raw or []
+			total_matched = len(elements)
+			total_capped = False
+		elements = elements[:max_elements]
+		elapsed_ms = int((time.perf_counter() - started) * 1000)
+		url = getattr(page, "url", "") or ""
+
+		doc_id = str(raw.get("docId") or raw.get("documentId") or "") or None if isinstance(raw, dict) else None
+		if doc_id is None and diff:
+			doc_id = await _read_snapshot_doc_id(page)
+		if doc_id is None and cached is not None:
+			doc_id = cached.doc_id
+		current = CachedSnapshot(
+			url=url,
+			doc_id=doc_id,
+			scope=scope,
+			entries=normalize_snapshot_entries(elements),
+		)
+		snapshot_cache_put(key, current)
+
+		url_str = _truncate_url(url, 160)
+		prefix = f"{action_note} | " if action_note else ""
+		if not diff:
+			return _render_snapshot_output(
+				elements, url_str, elapsed_ms, total_matched, total_capped, include_hrefs, max_length,
+				filter_str=filter,
+			)
+
+		delta = compute_snapshot_delta(cached, current, include_hrefs=include_hrefs)
+		reason = snapshot_diff_fallback_reason(cached, current, delta)
+		if reason is not None:
+			return prefix + _render_snapshot_output(
+				elements,
+				url_str,
+				elapsed_ms,
+				total_matched,
+				total_capped,
+				include_hrefs,
+				max_length,
+				note=f", diff fallback: {reason}",
+				filter_str=filter,
+			)
+		if not delta.lines:
+			return f"{prefix}Snapshot diff {url_str} ({elapsed_ms}ms): no changes ({delta.unchanged} elements unchanged)"
+		header = (
+			f"{prefix}Snapshot diff {url_str} "
+			f"({elapsed_ms}ms, +{delta.added}/~{delta.changed}/-{delta.removed} of {len(current.entries)}):"
+		)
+		lines = delta.lines
+		if max_length > 0 and sum(len(line) + 1 for line in lines) + len(header) + 1 > max_length:
+			kept: list[str] = []
+			budget = max(120, max_length - len(header) - 1)
+			used = 0
+			for line in lines:
+				if kept and used + len(line) + 1 > budget:
+					break
+				kept.append(line)
+				used += len(line) + 1
+			lines = kept + ["... [delta truncated]"]
+		return "\n".join([header] + lines)
+	except Exception as exc:
+		return f"Error capturing snapshot: {_format_playwright_error(exc)}"
+
+
 _UNSET = object()
 _NAV_RETRY_MARKERS = (
 	"execution context was destroyed",
@@ -3373,81 +3727,28 @@ async def snapshot(
 	filter: str = "",
 	viewport_only: bool = False,
 	max_length: int = _DEFAULT_OUTPUT_MAX_CHARS,
+	diff: bool = False,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""List visible interactive elements with refs (e0, e1, ...) across DOM, Shadow DOM, and same-origin iframes. Use filter/viewport_only to narrow; include_hrefs=True to show link URLs. Refs are stable for the document lifetime and reused across calls, so they are sparse and non-positional: do not assume e3 sits above e7. Reuse a ref only while its element survives; take a new snapshot after navigation or reload."""
+	"""List visible interactive elements with refs (e0, e1, ...) across DOM, Shadow DOM, and same-origin iframes. Use filter/viewport_only to narrow; include_hrefs=True to show link URLs. Refs are stable for the document lifetime and reused across calls, so they are sparse and non-positional: do not assume e3 sits above e7. Reuse a ref only while its element survives; take a new snapshot after navigation or reload. diff=True returns only [+]/[~]/[-] changes since the last snapshot on this tab."""
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
-		try:
-			raw = await _evaluate_with_nav_retry(
-				page,
-				_SNAPSHOT_JS,
-				{
-					"targetSelector": selector,
-					"maxElements": max_elements,
-					"includeShadow": include_shadow,
-					"includeIframes": include_iframes,
-					"includeHrefs": include_hrefs,
-					"filter": filter,
-					"viewportOnly": viewport_only,
-				},
-				timeout=10.0,
-			)
-		except asyncio.TimeoutError:
-			return "Error capturing snapshot: Timed out after 10000ms"
-		elapsed_ms = int((time.perf_counter() - t0) * 1000)
-
-		if isinstance(raw, dict):
-			elements = raw.get("items") or []
-			total_matched = int(raw.get("totalMatched", len(elements)))
-			total_capped = bool(raw.get("totalCapped", False))
-			try:
-				await asyncio.wait_for(
-					page.evaluate(
-						_SB_MIRROR_DOC_GLOBALS_JS,
-						{"docId": raw.get("docId"), "nextRef": raw.get("nextRef")},
-						isolated_context=False,
-					),
-					timeout=2.0,
-				)
-			except Exception:
-				pass
-		else:
-			elements = raw or []
-			total_matched = len(elements)
-			total_capped = False
-
-		url_str = _truncate_url(page.url, 160)
-		if not elements:
-			filter_note = f" matching '{filter}'" if filter else ""
-			return f"No interactive elements found{filter_note} on {url_str} ({elapsed_ms}ms)"
-
-		elements = elements[:max_elements]
-		rows = [_format_snapshot_row(el, idx, include_hrefs=include_hrefs) for idx, el in enumerate(elements)]
-		total_label = f"{total_matched}+" if total_capped else str(total_matched)
-		footer = "... [narrow with selector=, filter=, or viewport_only=True]"
-
-		if max_length > 0:
-			kept: list[str] = []
-			header_reserve = len(f"Snapshot {url_str} ({elapsed_ms}ms, showing {len(rows)} of {total_label} items):") + len(footer) + 2
-			budget = max(120, max_length - header_reserve)
-			cur = 0
-			for row in rows:
-				if kept and cur + len(row) + 1 > budget:
-					break
-				kept.append(row)
-				cur += len(row) + 1
-			rows = kept
-
-		shown = len(rows)
-		is_partial = shown < total_matched or total_capped
-		count_str = f"showing {shown} of {total_label} items" if is_partial else f"{shown} items"
-		header = f"Snapshot {url_str} ({elapsed_ms}ms, {count_str}):"
-		lines = [header] + rows
-		if is_partial:
-			lines.append(footer)
-		return "\n".join(lines)
+		return await capture_snapshot_diff(
+			page,
+			client_key=_session_key(ctx),
+			tab_id=snapshot_tab_id(page),
+			selector=selector,
+			max_elements=max_elements,
+			include_shadow=include_shadow,
+			include_iframes=include_iframes,
+			include_hrefs=include_hrefs,
+			filter=filter,
+			viewport_only=viewport_only,
+			max_length=max_length,
+			diff=diff,
+			started_at=t0,
+		)
 	except Exception as exc:
 		return f"Error capturing snapshot: {_format_playwright_error(exc)}"
 
@@ -5328,6 +5629,7 @@ async def close_tab(
 
 		url = page.url
 		tab_id = session.get_tab_id(page)
+		snapshot_cache_clear(tab_id=tab_id)
 		was_active = page == session.get_active_page_for(client_key)
 		try:
 			await asyncio.wait_for(keep_alive_mgr.stop(page), timeout=CDP_OP_TIMEOUT_S)

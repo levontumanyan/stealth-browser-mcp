@@ -23,6 +23,12 @@ The server delivers a tool cheat-sheet as its `instructions` and via `instructio
 
 - Multi-step portal navigation, scraping, paginated reads, and forms go to the `stealth-browser-subagent` skill, so verbose snapshots and DOM payloads stay out of parent context.
 
+## Repeat Snapshots
+
+- After a click, filter, typing, or modal interaction on the same page, use `snapshot(diff=True, tab=<owned tab_id>)` instead of a full snapshot: it returns only `[+]` added, `[~]` changed, and `[-]` removed elements, or a one-line "no changes" result.
+- The first snapshot, a URL/document change, a scope change, or a near-total rewrite falls back to a full snapshot with a short `diff fallback:` note. Keep the same selector/filter/viewport flags across diffs so the cache stays comparable.
+- If you need the full text again (for example before a handoff), call `snapshot(diff=False)`; both paths refresh the per-tab cache.
+
 ## Reaching Past The Basics
 
 - `state(...)` for in-memory framework stores (Next.js, Nuxt, Redux, React, Vue, Apollo, React Query).
