@@ -18,7 +18,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 AUDIT = REPO / "bin" / "stealth-browser-audit"
 E2E_DIR = REPO / "e2e"
-PROMPT_PATH = E2E_DIR / "prompt.md"
 RUNS_DIR = E2E_DIR / "runs"
 
 MIN_RESULTS = 5
@@ -30,6 +29,7 @@ REPORT_KEYS = [
     "results_count",
     "results_extracted",
     "search_url",
+    "terms_results",
     "job_titles",
     "evaluate_js_used",
     "notes",
@@ -39,6 +39,7 @@ REPORT_KEYS = [
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="Subagent wall-clock budget in seconds (default: %(default)s)")
+    parser.add_argument("--prompt", type=Path, default=Path("prompt.md"), help="Frozen prompt file inside e2e/ to run (default: %(default)s)")
     parser.add_argument("--baseline", type=Path, help="Scorecard JSON to diff audit counters against")
     parser.add_argument("--save-baseline", type=Path, help="Also write this run's scorecard to PATH as the new baseline")
     parser.add_argument("--keep-transcript", action="store_true", help="Print the full subagent reply before the verdict")
@@ -83,6 +84,11 @@ def parse_report(reply: str) -> dict:
                 value = int(value)
             except ValueError:
                 value = 0
+        if key == "terms_results":
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = {}
         if key == "job_titles":
             try:
                 value = json.loads(value)
@@ -115,6 +121,12 @@ def check(report: dict, audit: dict, session_id: str) -> tuple[list[dict], bool]
     add("min_results_extracted", isinstance(extracted, int) and extracted >= MIN_RESULTS, f"results_extracted={extracted}")
     titles = report.get("job_titles")
     add("job_titles_populated", bool(titles), f"{len(titles) if titles else 0} titles")
+    terms = report.get("terms_results")
+    if isinstance(terms, dict) and terms:
+        missing = [t for t, n in terms.items() if not isinstance(n, int) or n < 1]
+        add("all_terms_matched", not missing, f"{len(terms)} terms; no results for: {missing or 'none'}")
+    else:
+        add("all_terms_matched", True, "terms_results not part of this scenario")
     add("no_evaluate_js", report.get("evaluate_js_used") == "no", f"evaluate_js_used={report.get('evaluate_js_used', 'MISSING')}")
 
     summary = audit.get("summary", {})
@@ -129,7 +141,8 @@ def check(report: dict, audit: dict, session_id: str) -> tuple[list[dict], bool]
 
 def main() -> int:
     args = parse_args()
-    prompt = PROMPT_PATH.read_text()
+    prompt_path = E2E_DIR / args.prompt
+    prompt = prompt_path.read_text()
     prompt_sha = hashlib.sha256(prompt.encode()).hexdigest()
 
     print(f"Dispatching subagent (prompt sha256 {prompt_sha[:12]}, timeout {args.timeout}s)...", flush=True)
