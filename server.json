@@ -1,0 +1,16 @@
+{
+	"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+	"name": "io.github.levontumanyan/stealth-browser-mcp",
+	"description": "Stealth browser automation MCP server: CDP-first attach, Patchright fallback, shared daemon",
+	"version": "0.1.2",
+	"packages": [
+		{
+			"registryType": "pypi",
+			"identifier": "stealthmcp",
+			"version": "0.1.2",
+			"transport": {
+				"type": "stdio"
+			}
+		}
+	]
+}
