@@ -57,7 +57,8 @@ def test_cli_version_exits_zero():
 		timeout=60,
 	)
 	assert result.returncode == 0, result.stderr
-	assert "stealth-browser 0.1.1" in result.stdout
+	version = re.search(r'^__version__ = "(.+)"$', _script_text(), re.MULTILINE).group(1)
+	assert f"stealth-browser {version}" in result.stdout
 
 
 def test_cli_doctor_exits_zero():
