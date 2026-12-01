@@ -108,7 +108,7 @@ async def run_verification(headless: bool = True) -> dict[str, Any]:
 	try:
 		await sb.navigate(url, block_media=False)
 
-		base_snapshot = await sb.snapshot(max_elements=20)
+		base_snapshot = await sb.snapshot()
 		checks.append(_evaluate("seed_snapshot", base_snapshot, ("Snapshot ", "[e0]")))
 
 		modal_out = await sb.click(selector="#open-modal", snap_diff=True)

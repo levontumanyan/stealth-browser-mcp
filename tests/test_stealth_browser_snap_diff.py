@@ -181,3 +181,23 @@ def test_audit_counts_only_snap_diff_calls_and_avg_output_chars():
 	assert snap["tools"]["click"]["snap_diff_avg_chars"] == float(len(diff_body))
 	assert snap["sessions"][0]["snap_diff_calls"] == 1
 	assert snap["sessions"][0]["snap_diff_chars"] == len(diff_body)
+
+
+def test_audit_snap_diff_metrics_exclude_snapshot_diff_calls():
+	snapshot_body = "Snapshot diff http://example.test (2ms, +1/~0/-0 of 3):\n[+] e3 <button>"
+	snapshot_ev = sba._extract_call_event("snapshot", {"diff": True}, snapshot_body, False, None)
+	click_ev = sba._extract_call_event("click", {"snap_diff": True}, "Clicked\n[snap_diff]\n[+] e3", False, None)
+	assert snapshot_ev.get("sd") == 1
+	assert click_ev.get("sd") == 1
+
+	collector = sba.AuditCollector(None, [], [], 20.0, 2, use_cache=False)
+	state = sba._new_sess_state()
+	collector._apply_call_event("opencode", "ses2", "title", snapshot_ev, state)
+	collector._apply_call_event("opencode", "ses2", "title", click_ev, state)
+	collector._finalize_session("opencode", "ses2", "title", state, "")
+
+	snap = collector.build_snapshot(None, "all")
+	assert snap["summary"]["snap_diff_calls"] == 1
+	assert snap["summary"]["snapshot_diff_calls"] == 1
+	assert snap["tools"]["snapshot"]["snap_diff_calls"] == 0
+	assert snap["tools"]["click"]["snap_diff_calls"] == 1

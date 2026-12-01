@@ -727,6 +727,9 @@ def _new_sess_state() -> dict[str, Any]:
 		"snapshot_rows": 0,
 		"snap_diff_calls": 0,
 		"snap_diff_chars": 0,
+		"snapshot_diff_calls": 0,
+		"snapshot_diff_chars": 0,
+		"snapshot_diff_fallbacks": 0,
 		"last_js_intent": "",
 	}
 
@@ -851,12 +854,16 @@ def _extract_call_event(
 		ev["ne"] = 1
 	if shared_exec:
 		ev["se"] = 1
-	if raw_args.get("snap_diff"):
+	if tool != "snapshot" and raw_args.get("snap_diff"):
 		ev["sd"] = 1
 	if tool == "snapshot":
 		srows = len(SNAPSHOT_ROW_RE.findall(body))
 		if srows:
 			ev["sr"] = srows
+		if str(raw_args.get("diff", "")).lower() in ("1", "true"):
+			ev["sd"] = 1
+			if "diff fallback:" in body:
+				ev["sdf"] = 1
 	if tool == "set_headless":
 		ev["hargs"] = raw_args
 		ev["hout"] = body[:160].replace("\n", " ")
@@ -1178,6 +1185,9 @@ class AuditCollector:
 		self.domains = collections.Counter()
 		self.call_chars: dict[str, list[int]] = collections.defaultdict(list)
 		self.call_input_chars: dict[str, list[int]] = collections.defaultdict(list)
+		self.snapshot_diff_chars: list[int] = []
+		self.snapshot_diff_calls = 0
+		self.snapshot_diff_fallbacks = 0
 		self.call_latencies: dict[str, list[float]] = collections.defaultdict(list)
 		self.snap_diff_calls = 0
 		self.snap_diff_chars: list[int] = []
@@ -1244,6 +1254,7 @@ class AuditCollector:
 			("first_call_at", None), ("last_call_at", None),
 			("snapshot_calls", 0), ("snapshot_chars", 0), ("snapshot_rows", 0),
 			("snap_diff_calls", 0), ("snap_diff_chars", 0),
+			("snapshot_diff_calls", 0), ("snapshot_diff_chars", 0), ("snapshot_diff_fallbacks", 0),
 			("last_js_intent", ""),
 		):
 			sess_state.setdefault(key, default)
@@ -1255,7 +1266,15 @@ class AuditCollector:
 			sess_state["snapshot_calls"] += 1
 			sess_state["snapshot_chars"] += chars
 			sess_state["snapshot_rows"] += snap_rows
-		if ev.get("sd"):
+			if ev.get("sd"):
+				self.snapshot_diff_calls += 1
+				self.snapshot_diff_chars.append(chars)
+				sess_state["snapshot_diff_calls"] += 1
+				sess_state["snapshot_diff_chars"] += chars
+				if ev.get("sdf"):
+					self.snapshot_diff_fallbacks += 1
+					sess_state["snapshot_diff_fallbacks"] += 1
+		if tool != "snapshot" and ev.get("sd"):
 			self.snap_diff_calls += 1
 			self.snap_diff_chars.append(chars)
 			self.snap_diff_call_chars[tool].append(chars)
@@ -2184,6 +2203,9 @@ class AuditCollector:
 				"snap_diff_calls": self.snap_diff_calls,
 				"snap_diff_avg_output_chars": round(sum(self.snap_diff_chars) / len(self.snap_diff_chars), 1) if self.snap_diff_chars else 0.0,
 				"snap_diff_total_output_chars": sum(self.snap_diff_chars),
+				"snapshot_diff_calls": self.snapshot_diff_calls,
+				"snapshot_diff_avg_chars": round(sum(self.snapshot_diff_chars) / len(self.snapshot_diff_chars), 1) if self.snapshot_diff_chars else 0.0,
+				"snapshot_diff_fallbacks": self.snapshot_diff_fallbacks,
 				"error_then_retry": self.error_then_retry,
 				"total_output_chars": total_chars,
 				"calls_per_session": {
@@ -2308,6 +2330,7 @@ def compute_diff(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str,
 		row("Silent arg drops / 1k calls", _rate_per_1k(bs.get("silent_param_mismatches_total", 0), b_calls), _rate_per_1k(cs.get("silent_param_mismatches_total", 0), c_calls), "/1k", True),
 		row("Schema reads / session", bs.get("schema_reads_per_session", 0), cs.get("schema_reads_per_session", 0), "/sess", True),
 		row("Schema reads / AGY session", schema_reads_per_agy(bs), schema_reads_per_agy(cs), "/agy", True),
+		row("snapshot avg chars", bt.get("snapshot", {}).get("avg_chars", 0), ct.get("snapshot", {}).get("avg_chars", 0), "ch", True),
 		row("batch share", bt.get("batch", {}).get("share_pct", 0), ct.get("batch", {}).get("share_pct", 0), "%", False),
 		row("state share", bt.get("state", {}).get("share_pct", 0), ct.get("state", {}).get("share_pct", 0), "%", False),
 	]
@@ -2437,6 +2460,11 @@ def format_report(snap: dict[str, Any], top_n: int, max_samples: int, diff: Opti
 	lines.append(
 		f"Auth/login/2FA/CAPTCHA sessions: {s['auth_or_login_sessions']}/{s['sessions']} ({s['auth_or_login_pct']}%) | "
 		f"Error->immediate retry: {s['error_then_retry']}"
+	)
+	lines.append(
+		f"Snapshot diff calls: {s.get('snapshot_diff_calls', 0)} "
+		f"(avg {s.get('snapshot_diff_avg_chars', 0.0):.0f} ch/call, "
+		f"full-snapshot fallbacks: {s.get('snapshot_diff_fallbacks', 0)})"
 	)
 	if snap["other_browser_mcps"] or snap["browser_subagents"]:
 		lines.append(
