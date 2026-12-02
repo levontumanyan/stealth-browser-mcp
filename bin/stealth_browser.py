@@ -3290,8 +3290,10 @@ async def _set_checked_with_fallback(
 		return "OK"
 	except Exception:
 		current = await _checked_state(loc)
-		if current is None or current == state:
+		if current is None:
 			raise
+		if current == state:
+			return "OK (already in state)"
 		await loc.click(timeout=timeout_ms, force=force)
 		after = await _checked_state(loc)
 		if after is None or after != state:
@@ -3314,6 +3316,25 @@ async def _first_visible_option(loc) -> Optional[object]:
 	return None
 
 
+async def _verify_custom_selection(loc, option, value: str, label: str) -> str:
+	try:
+		if await loc.get_attribute("aria-expanded", timeout=1000) == "false":
+			return "collapsed"
+	except Exception:
+		pass
+	try:
+		if option is not None and await option.get_attribute("aria-selected", timeout=1000) == "true":
+			return "selected"
+	except Exception:
+		pass
+	try:
+		if value and value in (await loc.text_content(timeout=1000) or ""):
+			return "value shown"
+	except Exception:
+		pass
+	raise ValueError(f"custom dropdown {label}: no option matched '{value}' (selection not verified)")
+
+
 async def _select_custom_option(
 	page: Page, loc, label: str, value: str, timeout_ms: int, force: bool
 ) -> str:
@@ -3333,7 +3354,8 @@ async def _select_custom_option(
 		option = await _first_visible_option(filtered)
 	if option is not None:
 		await option.click(timeout=timeout_ms, force=force)
-		return "OK (custom dropdown, option clicked)"
+		mode = await _verify_custom_selection(loc, option, value, label)
+		return f"OK (custom dropdown, option clicked, {mode})"
 
 	if value:
 		try:
@@ -3345,13 +3367,15 @@ async def _select_custom_option(
 			pass
 	if option is not None:
 		await option.click(timeout=timeout_ms, force=force)
-		return "OK (custom dropdown, typed to filter)"
+		mode = await _verify_custom_selection(loc, option, value, label)
+		return f"OK (custom dropdown, typed to filter, {mode})"
 
 	try:
 		await page.keyboard.press("Enter")
 	except Exception:
 		pass
-	return "OK (custom dropdown, keyboard-selected)"
+	mode = await _verify_custom_selection(loc, None, value, label)
+	return f"OK (custom dropdown, keyboard-selected, {mode})"
 
 
 def _format_snapshot_row(el: dict, fallback_idx: int, include_hrefs: bool = False) -> str:
