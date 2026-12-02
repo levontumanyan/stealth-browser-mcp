@@ -37,9 +37,10 @@ Give the subagent a self-contained brief specifying:
    - `extract(container_selector=..., fields={...}, tab="tN")` for repeated cards, listings, table rows, or reading form input values (`fields={"price": "@value #priceInput"}`) instead of `evaluate_js`.
    - `state(tab="tN")` for Next.js, Nuxt, Redux, React Fiber, Vue, Apollo, or React Query in-memory stores.
    - `snapshot(tab="tN")` (with optional `filter="..."` and/or `viewport_only=True` to narrow interactive refs `e0`, `e1`), followed by `batch(actions=[...], tab="tN")` for multi-step clicks/fills. The snapshot delta cache is per client session and tab: take the baseline `snapshot` once per owned tab; repeats and actions then return deltas by default. A `diff fallback: no prior snapshot` note on a fresh client session just means no baseline was taken yet — it is not a failure or a sign that diffing is unavailable.
+   - Form writes via `batch`: `{action:'set_checked', selector|ref, state:true|false}` for checkboxes/radios, `{action:'select_option'|'select', selector|ref, value}` for native `<select>` and custom aria comboboxes/listboxes — never evaluate_js to write form state.
    - `get_content(tab="tN")` (with optional `filter="..."` and/or `offset=...` for filtered or paginated text reads instead of dumping full pages).
    - `fetch(url=..., save_path=..., tab="tN")` for authenticated JSON APIs or binary/PDF/blob downloads directly to disk.
-   - `evaluate_js(expression=..., tab="tN")` for targeted DOM reads; pass `main_world=True` only for custom page-world globals not covered by `state()`.
+   - `evaluate_js(expression=..., tab="tN")` for targeted DOM reads; pass `main_world=True` only for custom page-world globals not covered by `state()`. Never use it to write form state — use `batch` `set_checked` for checkboxes/radios and `select_option`/`select` for dropdowns (native and aria custom).
    - `wait_for(selector=..., text=..., url_contains=..., tab="tN")` instead of JS polling loops.
 6. **Clean up and report concisely**:
    - Call `close_tab(tab="tN")` when finished (skip only if the user explicitly asked to keep the tab open). Never call `close_browser` (and avoid `restart_browser` or `set_headless` unless explicitly asked) — the shared daemon serves sibling agents and parent sessions.

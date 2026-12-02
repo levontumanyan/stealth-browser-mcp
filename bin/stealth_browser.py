@@ -152,7 +152,8 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"- click(selector='', ref='', text='', force=False, tab=-1, timeout_ms=5000, snap_diff=True)\n"
 	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='', snap_diff=True)\n"
 	"- press_key(key, tab=-1) | scroll(direction='down', amount=600, tab=-1) | screenshot(save_path='', tab=-1, full_page=False, selector='', ref='', annotate=False)\n"
-	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1, snap_diff=True)\n"
+	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'select_option'|'set_checked'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1, snap_diff=True)\n"
+	"  Form writes: {action:'set_checked', state:true|false} checks/unchecks checkboxes and radios; {action:'select_option'|'select', value} selects in native <select> AND custom aria comboboxes/listboxes (opens, filters by text, clicks the option). Never evaluate_js to write form state.\n"
 	"  After a state-changing action on a page you already snapshotted, the action response appends the delta ([+]/[~]/[-] or 'no changes') by default — one combined delta after batch's last step. snap_diff=False disables. Skipped with a short note naming the reason (no cached snapshot in this session, unstable page / large rewrite, url or scope changed).\n"
 	"- evaluate_js(expression='', tab=-1, timeout_ms=15000, script='', max_length=8000, main_world=False)\n"
 	"- fetch(url, method='GET', headers=None, body=None, response_type='auto', tab=-1, timeout_ms=15000, save_path='', max_length=8000)\n"
@@ -3263,6 +3264,120 @@ async def _js_type_ref(page: Page, ref_id: str, text: str, clear_first: bool = T
 		return False
 
 
+async def _checked_state(loc) -> Optional[bool]:
+	try:
+		val = await asyncio.wait_for(
+			loc.evaluate(
+				"el => el.type === 'checkbox' || el.type === 'radio' ? el.checked : (el.getAttribute('aria-checked') === 'true')"
+			),
+			timeout=2.0,
+		)
+	except Exception:
+		return None
+	if val is None:
+		return None
+	return bool(val)
+
+
+async def _set_checked_with_fallback(
+	loc, label: str, state: bool, timeout_ms: int, force: bool
+) -> str:
+	try:
+		if hasattr(loc, "set_checked"):
+			await loc.set_checked(state, timeout=timeout_ms, force=force)
+		else:
+			await (loc.check() if state else loc.uncheck())
+		return "OK"
+	except Exception:
+		current = await _checked_state(loc)
+		if current is None:
+			raise
+		if current == state:
+			return "OK (already in state)"
+		await loc.click(timeout=timeout_ms, force=force)
+		after = await _checked_state(loc)
+		if after is None or after != state:
+			raise
+		return "OK (aria widget, clicked)"
+
+
+async def _first_visible_option(loc) -> Optional[object]:
+	try:
+		cnt = await loc.count()
+	except Exception:
+		return None
+	for idx in range(min(cnt, 20)):
+		item = loc.nth(idx)
+		try:
+			if await item.is_visible():
+				return item
+		except Exception:
+			continue
+	return None
+
+
+async def _verify_custom_selection(loc, option, value: str, label: str) -> str:
+	try:
+		if await loc.get_attribute("aria-expanded", timeout=1000) == "false":
+			return "collapsed"
+	except Exception:
+		pass
+	try:
+		if option is not None and await option.get_attribute("aria-selected", timeout=1000) == "true":
+			return "selected"
+	except Exception:
+		pass
+	try:
+		if value and value in (await loc.text_content(timeout=1000) or ""):
+			return "value shown"
+	except Exception:
+		pass
+	raise ValueError(f"custom dropdown {label}: no option matched '{value}' (selection not verified)")
+
+
+async def _select_custom_option(
+	page: Page, loc, label: str, value: str, timeout_ms: int, force: bool
+) -> str:
+	is_open = False
+	try:
+		expanded = await loc.get_attribute("aria-expanded", timeout=1000)
+		is_open = expanded == "true"
+	except Exception:
+		pass
+	if not is_open:
+		await loc.click(timeout=timeout_ms, force=force)
+
+	option_loc = page.get_by_role("option", name=value, exact=True)
+	option = await _first_visible_option(option_loc)
+	if option is None:
+		filtered = page.locator('[role="option"], [role="menuitem"]', has_text=value)
+		option = await _first_visible_option(filtered)
+	if option is not None:
+		await option.click(timeout=timeout_ms, force=force)
+		mode = await _verify_custom_selection(loc, option, value, label)
+		return f"OK (custom dropdown, option clicked, {mode})"
+
+	if value:
+		try:
+			await page.keyboard.type(value, timeout=timeout_ms)
+			option = await _first_visible_option(option_loc)
+			if option is None:
+				option = await _first_visible_option(filtered)
+		except Exception:
+			pass
+	if option is not None:
+		await option.click(timeout=timeout_ms, force=force)
+		mode = await _verify_custom_selection(loc, option, value, label)
+		return f"OK (custom dropdown, typed to filter, {mode})"
+
+	try:
+		await page.keyboard.press("Enter")
+	except Exception:
+		pass
+	mode = await _verify_custom_selection(loc, None, value, label)
+	return f"OK (custom dropdown, keyboard-selected, {mode})"
+
+
 def _format_snapshot_row(el: dict, fallback_idx: int, include_hrefs: bool = False) -> str:
 	ref = el.get("ref") or f"e{el.get('index', fallback_idx)}"
 	tag = el.get("tag", "")
@@ -3858,7 +3973,7 @@ async def batch(
 	snap_diff: bool = True,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, press, wait_for, sleep, evaluate (fields: selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms). By default (snap_diff=True) appends one combined snapshot delta after the last step when a cached baseline exists; pass snap_diff=False to disable."""
+	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, select_option, set_checked, press, wait_for, sleep, evaluate (fields: selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms). By default (snap_diff=True) appends one combined snapshot delta after the last step when a cached baseline exists; pass snap_diff=False to disable."""
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
@@ -3936,14 +4051,31 @@ async def batch(
 						raise
 				results.append(f"[{idx}] type {label} ({'with Enter' if press_enter else ''}): OK")
 
-			elif act == "select":
+			elif act in ("select", "select_option"):
 				if not (sel or ref):
-					results.append(f"[{idx}] select: SKIPPED (missing 'selector' or 'ref')")
+					results.append(f"[{idx}] {act}: SKIPPED (missing 'selector' or 'ref')")
 					continue
 				val = str(item.get("value") if item.get("value") is not None else item.get("text", ""))
 				loc, label, _, _ = await _resolve_locator(page, selector=sel, ref=ref)
-				await loc.select_option(val, timeout=timeout, force=force)
-				results.append(f"[{idx}] select {label} option '{val}': OK")
+				try:
+					tag = (await asyncio.wait_for(loc.evaluate("el => (el.tagName || '').toLowerCase()"), timeout=2.0) or "").lower()
+				except Exception:
+					tag = ""
+				if tag == "select":
+					await loc.select_option(val, timeout=timeout, force=force)
+					results.append(f"[{idx}] {act} {label} option '{val}': OK")
+				else:
+					detail = await _select_custom_option(page, loc, label, val, timeout, force)
+					results.append(f"[{idx}] {act} {label} option '{val}': {detail}")
+
+			elif act == "set_checked":
+				if not (sel or ref):
+					results.append(f"[{idx}] set_checked: SKIPPED (missing 'selector' or 'ref')")
+					continue
+				state = bool(item.get("state", True))
+				loc, label, ref_id, matched = await _resolve_locator(page, selector=sel, ref=ref)
+				detail = await _set_checked_with_fallback(loc, label, state, timeout, force)
+				results.append(f"[{idx}] set_checked {label} -> {state}: {detail}")
 
 			elif act == "press":
 				key = item.get("key") or item.get("button", "Enter")
