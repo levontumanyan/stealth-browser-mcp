@@ -153,7 +153,7 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='', snap_diff=False)\n"
 	"- press_key(key, tab=-1) | scroll(direction='down', amount=600, tab=-1) | screenshot(save_path='', tab=-1, full_page=False, selector='', ref='', annotate=False)\n"
 	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1, snap_diff=False)\n"
-	"  After a state-changing action on a page you already snapshotted, prefer snap_diff=True over a separate snapshot(diff=True) follow-up: it appends only the delta ([+]/[~]/[-] or 'no changes') in the same round trip. batch emits one combined delta after its last step. Off by default; skipped with a short note when no usable prior snapshot exists.\n"
+	"  After a state-changing action on a page you already snapshotted, prefer snap_diff=True over a separate snapshot(diff=True) follow-up: it appends only the delta ([+]/[~]/[-] or 'no changes') in the same round trip. batch emits one combined delta after its last step. Off by default; skipped with a short note naming the reason (no cached snapshot, unstable page / large rewrite, url or scope changed).\n"
 	"- evaluate_js(expression='', tab=-1, timeout_ms=15000, script='', max_length=8000, main_world=False)\n"
 	"- fetch(url, method='GET', headers=None, body=None, response_type='auto', tab=-1, timeout_ms=15000, save_path='', max_length=8000)\n"
 	"- state(framework='auto', selector='', tab=-1, max_length=8000) | set_media(enable_media=True, tab=-1) | set_animations(enabled=False, persist=True)\n"
@@ -2542,16 +2542,34 @@ def _action_delta_suffix(page: Page, before_url: str, before_dialogs: int) -> st
 
 
 _SNAP_DIFF_SETTLE_JS = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
-_SNAP_DIFF_SKIP_NOTE = "[snap_diff: skipped (no cached snapshot or unstable page)]"
+_SNAP_DIFF_SKIP_NOTES = {
+	"no prior snapshot": "no cached snapshot in this session",
+	"url changed": "url changed",
+	"document changed": "unstable page / document rewrite",
+	"scope changed": "scope changed",
+	"delta too large": "unstable page / large rewrite",
+}
 
 
-async def _snapshot_delta_for_action(page: Page, *, client_key: str, tab: Union[int, str]) -> Optional[str]:
+def _snap_diff_skip_note(reason: Optional[str]) -> str:
+	detail = _SNAP_DIFF_SKIP_NOTES.get(reason or "", reason) or "snapshot unavailable"
+	return f"[snap_diff: skipped ({detail})]"
+
+
+async def _snapshot_delta_for_action(
+	page: Page,
+	*,
+	client_key: str,
+	tab: Union[int, str],
+	skip_reason_out: Optional[list[str]] = None,
+) -> Optional[str]:
 	"""#33 integration seam: action-combined delta without full-snapshot fallbacks."""
 	return await capture_snapshot_diff(
 		page,
 		client_key=client_key,
 		tab_id=snapshot_tab_id(page),
 		fallback_to_full=False,
+		skip_reason_out=skip_reason_out,
 	)
 
 
@@ -2564,9 +2582,10 @@ async def _settle_for_snap_diff(page: Page) -> None:
 
 async def _snap_diff_suffix(page: Page, ctx: Optional[Context], tab: Union[int, str]) -> str:
 	await _settle_for_snap_diff(page)
-	delta = await _snapshot_delta_for_action(page, client_key=_session_key(ctx), tab=tab)
+	skip_reasons: list[str] = []
+	delta = await _snapshot_delta_for_action(page, client_key=_session_key(ctx), tab=tab, skip_reason_out=skip_reasons)
 	if not delta:
-		return "\n" + _SNAP_DIFF_SKIP_NOTE
+		return "\n" + _snap_diff_skip_note(skip_reasons[0] if skip_reasons else None)
 	return "\n[snap_diff]\n" + delta
 
 
@@ -3517,6 +3536,7 @@ async def capture_snapshot_diff(
 	diff: bool = True,
 	fallback_to_full: bool = True,
 	started_at: Optional[float] = None,
+	skip_reason_out: Optional[list[str]] = None,
 ) -> Optional[str]:
 	"""Capture a snapshot, cache it per (client_key, tab_id), and emit a ref-keyed delta when diff=True. fallback_to_full=False returns None instead of a full snapshot on fallback."""
 	started = started_at if started_at is not None else time.perf_counter()
@@ -3590,6 +3610,8 @@ async def capture_snapshot_diff(
 		reason = snapshot_diff_fallback_reason(cached, current, delta)
 		if reason is not None:
 			if not fallback_to_full:
+				if skip_reason_out is not None:
+					skip_reason_out.append(reason)
 				return None
 			return prefix + _render_snapshot_output(
 				elements,

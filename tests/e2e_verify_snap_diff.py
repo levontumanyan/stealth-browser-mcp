@@ -124,7 +124,7 @@ async def run_verification(headless: bool = True) -> dict[str, Any]:
 		checks.append({
 			"name": "no_change",
 			"status": "PASS" if ("[snap_diff]" in nochange_out and (
-				"no changes" in nochange_out or sb._SNAP_DIFF_SKIP_NOTE in nochange_out
+				"no changes" in nochange_out or "[snap_diff: skipped (" in nochange_out
 			)) else "FAIL",
 			"output": nochange_out[:1200],
 		})
@@ -140,7 +140,7 @@ async def run_verification(headless: bool = True) -> dict[str, Any]:
 		checks.append({
 			"name": "first_call_no_cache",
 			"status": "PASS" if (
-				sb._SNAP_DIFF_SKIP_NOTE in nocache_out or "no prior" in nocache_out.lower() or "no cached" in nocache_out.lower()
+				"[snap_diff: skipped (" in nocache_out or "no prior" in nocache_out.lower() or "no cached" in nocache_out.lower()
 			) and "Snapshot " not in nocache_out else "FAIL",
 			"output": nocache_out[:1200],
 		})
