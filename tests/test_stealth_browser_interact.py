@@ -216,7 +216,7 @@ def test_click_ref_js_fallback_when_unmatched_and_not_on_matched_non_force(patch
 	page.evaluate = AsyncMock(return_value=True)
 	patch_page(page)
 
-	res = asyncio.run(sb.click(ref="e9"))
+	res = asyncio.run(sb.click(ref="e9", snap_diff=False))
 	assert "Clicked element matching ref 'e9'" in res
 	page.evaluate.assert_awaited_once()
 	assert page.evaluate.call_args.args[1] == {"refId": "e9"}

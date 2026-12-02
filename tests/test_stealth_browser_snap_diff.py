@@ -100,23 +100,47 @@ def patch_page(monkeypatch):
 	return _install
 
 
-def test_signatures_default_to_false_and_cheatsheet_documents_snap_diff():
+def test_signatures_default_on_and_cheatsheet_documents_snap_diff():
 	for tool in (sb.click, sb.type, sb.batch):
 		param = inspect.signature(tool).parameters["snap_diff"]
-		assert param.default is False
-	assert "snap_diff=False" in sb.STEALTH_BROWSER_CHEATSHEET
+		assert param.default is True
+	assert inspect.signature(sb.snapshot).parameters["diff"].default is True
+	assert "diff=True" in sb.STEALTH_BROWSER_CHEATSHEET and "diff=False" in sb.STEALTH_BROWSER_CHEATSHEET
 	assert "snap_diff" in Path("skills/stealth-browser-usage/SKILL.md").read_text(encoding="utf-8")
 
 
-def test_click_without_snap_diff_is_byte_identical(patch_page, monkeypatch):
+def test_click_with_snap_diff_false_is_byte_identical(patch_page, monkeypatch):
 	page = patch_page(FakePage())
 	helper = AsyncMock(side_effect=AssertionError("helper must not run"))
 	monkeypatch.setattr(sb, "_snapshot_delta_for_action", helper)
 
-	out = asyncio.run(sb.click(selector="#save"))
+	out = asyncio.run(sb.click(selector="#save", snap_diff=False))
 
 	assert out == "Clicked element matching '#save' on https://example.test/app"
 	helper.assert_not_awaited()
+
+
+def test_click_default_snap_diff_appends_delta_without_explicit_flag(patch_page, monkeypatch):
+	patch_page(FakePage())
+	helper = AsyncMock(return_value="[+] e3 <button> \"Save\"")
+	monkeypatch.setattr(sb, "_snapshot_delta_for_action", helper)
+
+	out = asyncio.run(sb.click(selector="#save"))
+
+	assert out == (
+		"Clicked element matching '#save' on https://example.test/app"
+		"\n[snap_diff]\n[+] e3 <button> \"Save\""
+	)
+	assert helper.await_count == 1
+
+
+def test_click_default_snap_diff_with_no_baseline_still_skips_with_note(patch_page):
+	patch_page(FakePage())
+	out = asyncio.run(sb.click(selector="#save"))
+	assert out == (
+		"Clicked element matching '#save' on https://example.test/app"
+		"\n[snap_diff: skipped (no cached snapshot in this session)]"
+	)
 
 
 def test_click_appends_one_delta_and_passes_client_key_and_tab(patch_page, monkeypatch):
@@ -210,10 +234,10 @@ def test_settle_runs_only_for_snap_diff(patch_page, monkeypatch):
 	monkeypatch.setattr(sb, "_settle_for_snap_diff", settle)
 	monkeypatch.setattr(sb, "_snapshot_delta_for_action", AsyncMock(return_value="no changes"))
 
-	asyncio.run(sb.click(selector="#save"))
+	asyncio.run(sb.click(selector="#save", snap_diff=False))
 	assert settle.await_count == 0
 
-	asyncio.run(sb.click(selector="#save", snap_diff=True))
+	asyncio.run(sb.click(selector="#save"))
 	assert settle.await_count == 1
 
 

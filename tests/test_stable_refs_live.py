@@ -130,7 +130,7 @@ def test_stable_refs_survive_insertion_shadow_iframe_and_reload(base_url, monkey
 			button.textContent = 'Banner';
 			document.getElementById('insert').prepend(button);
 		}""")
-		second = await sb.snapshot()
+		second = await sb.snapshot(diff=False)
 		for label, ref in refs.items():
 			assert _ref_of(label, second) == ref
 		banner_ref = _ref_of("Banner", second)
@@ -158,7 +158,7 @@ def test_stable_refs_survive_insertion_shadow_iframe_and_reload(base_url, monkey
 		assert await page.evaluate("() => document.getElementById('choice').value") == "two"
 
 		await page.reload(wait_until="load")
-		third = await sb.snapshot()
+		third = await sb.snapshot(diff=False)
 		assert await page.evaluate("() => window.__sbDocId") != doc_id
 		assert await page.evaluate("() => window.__sbDocId", isolated_context=False) != doc_id
 		assert await page.evaluate("() => window.__sbNextRef") < counter

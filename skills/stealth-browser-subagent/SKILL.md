@@ -36,7 +36,7 @@ Give the subagent a self-contained brief specifying:
 5. **Prefer structured, compact, low-roundtrip tools**:
    - `extract(container_selector=..., fields={...}, tab="tN")` for repeated cards, listings, table rows, or reading form input values (`fields={"price": "@value #priceInput"}`) instead of `evaluate_js`.
    - `state(tab="tN")` for Next.js, Nuxt, Redux, React Fiber, Vue, Apollo, or React Query in-memory stores.
-   - `snapshot(tab="tN")` (with optional `filter="..."` and/or `viewport_only=True` to narrow interactive refs `e0`, `e1`), followed by `batch(actions=[...], tab="tN")` for multi-step clicks/fills. The snapshot delta cache is per client session and tab: take the baseline `snapshot` once per owned tab, then use `diff=True` / `snap_diff=True` within the same session; a `diff fallback: no prior snapshot` note on a fresh client session just means no baseline was taken yet — it is not a failure or a sign that diffing is unavailable.
+   - `snapshot(tab="tN")` (with optional `filter="..."` and/or `viewport_only=True` to narrow interactive refs `e0`, `e1`), followed by `batch(actions=[...], tab="tN")` for multi-step clicks/fills. The snapshot delta cache is per client session and tab: take the baseline `snapshot` once per owned tab; repeats and actions then return deltas by default. A `diff fallback: no prior snapshot` note on a fresh client session just means no baseline was taken yet — it is not a failure or a sign that diffing is unavailable.
    - `get_content(tab="tN")` (with optional `filter="..."` and/or `offset=...` for filtered or paginated text reads instead of dumping full pages).
    - `fetch(url=..., save_path=..., tab="tN")` for authenticated JSON APIs or binary/PDF/blob downloads directly to disk.
    - `evaluate_js(expression=..., tab="tN")` for targeted DOM reads; pass `main_world=True` only for custom page-world globals not covered by `state()`.
@@ -54,7 +54,7 @@ stealth-browser batch --calls calls.json --out-dir DIR [--preview-chars 600]
 ```
 
 - `calls.json` is a list of `{"name": <tool>, "args": {...}, "save_as": <file>}` entries; `{"resource": "instructions://cheatsheet"}` entries are also accepted.
-- One persistent stdio server process serves the whole job, so per-(client, tab) snapshot state (e.g. `snapshot(diff=True)` baselines) survives across the job's calls — sequence your calls accordingly (full snapshot first, then diffs).
+- One persistent stdio server process serves the whole job, so per-(client, tab) snapshot state (delta baselines) survives across the job's calls — a full snapshot on first call sets the baseline; repeats and actions then return deltas automatically.
 - Every payload is written under `--out-dir`; each call prints one JSON line `{"name", "ok", "file", "len", "preview"}` with the preview truncated to `--preview-chars` — raw DOM never reaches agent context.
 - Read only the printed previews and selectively `Read` saved files that matter; do not dump file contents wholesale into context.
 - Not for interactive flows (login/2FA/CAPTCHA handoff, judgment-dependent forms) — use the in-context workflow above for those.

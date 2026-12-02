@@ -62,7 +62,7 @@ def test_nav_retry_snapshot_extract_state_and_get_content(monkeypatch):
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page))
 	out_snap = asyncio.run(sb.snapshot())
 	assert "[e0] <button> #go \"Go\"" in out_snap
-	assert page.evaluate.await_count == 3
+	assert page.evaluate.await_count == 5
 	page.wait_for_load_state.assert_awaited_once()
 
 	page2 = _NavPage()
@@ -125,7 +125,7 @@ def test_click_and_batch_overlay_fallback_and_two_phase_timeout(monkeypatch):
 	page._locators["#pending"] = loc_sel
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page))
 
-	res_sel = asyncio.run(sb.click(selector="#pending", timeout_ms=5000))
+	res_sel = asyncio.run(sb.click(selector="#pending", timeout_ms=5000, snap_diff=False))
 	assert "(js-dispatched after overlay interception)" in res_sel
 	loc_sel.click.assert_awaited_once_with(timeout=2000)
 	loc_sel.evaluate.assert_awaited_once()
@@ -138,7 +138,7 @@ def test_click_and_batch_overlay_fallback_and_two_phase_timeout(monkeypatch):
 	page_ref.evaluate = AsyncMock(return_value=True)
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page_ref))
 
-	res_ref = asyncio.run(sb.click(ref="e23", force=False, timeout_ms=5000))
+	res_ref = asyncio.run(sb.click(ref="e23", force=False, timeout_ms=5000, snap_diff=False))
 	assert "(js-dispatched after overlay interception)" in res_ref
 	loc_ref.click.assert_awaited_once_with(timeout=2000)
 	page_ref.evaluate.assert_awaited_once()
@@ -149,7 +149,7 @@ def test_click_and_batch_overlay_fallback_and_two_phase_timeout(monkeypatch):
 	page_slow._locators["#slow"] = loc_slow
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page_slow))
 
-	res_slow = asyncio.run(sb.click(selector="#slow", timeout_ms=5000))
+	res_slow = asyncio.run(sb.click(selector="#slow", timeout_ms=5000, snap_diff=False))
 	assert "Clicked element matching '#slow'" in res_slow
 	assert "(js-dispatched" not in res_slow
 	assert [c.kwargs["timeout"] for c in loc_slow.click.call_args_list] == [2000, 3000]
@@ -160,7 +160,7 @@ def test_click_and_batch_overlay_fallback_and_two_phase_timeout(monkeypatch):
 	page_batch._locators["#submit"] = loc_batch
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page_batch))
 
-	res_batch = asyncio.run(sb.batch(actions=[{"action": "click", "selector": "#submit", "timeout_ms": 5000}]))
+	res_batch = asyncio.run(sb.batch(actions=[{"action": "click", "selector": "#submit", "timeout_ms": 5000}], snap_diff=False))
 	assert "[0] click '#submit' (js-dispatched after overlay interception): OK" in res_batch
 
 
@@ -207,7 +207,8 @@ def test_stale_tab_error_includes_open_tabs_and_batch_partial_progress(monkeypat
 				{"action": "click", "selector": "#ok"},
 				{"action": "click", "selector": "#fail", "timeout_ms": 1000},
 				{"action": "click", "selector": "#never"},
-			]
+			],
+			snap_diff=False,
 		)
 	)
 	assert "Batch failed at step [1] (1/3 completed)" in res

@@ -78,19 +78,41 @@ def test_delta_reports_added_changed_and_removed(use_page):
 	out = asyncio.run(sb.snapshot(diff=True))
 
 	assert out.startswith("Snapshot diff ")
+	assert "vs baseline " in out and "tab " in out
 	assert "[~] [e0] <button> #e0 \"Saved\"" in out
 	assert "[+] [e2] <input> #e2 \"Name\"" in out
 	assert "[-] e1" in out
 	assert "no changes" not in out
 
 
-def test_no_changes_is_one_line(use_page):
+def test_no_changes_is_one_delta_line_with_context_trailer(use_page):
 	page = use_page(FakePage(items=[_item("e0", text="Save"), _item("e1", text="Cancel")]))
 	asyncio.run(sb.snapshot())
 	out = asyncio.run(sb.snapshot(diff=True))
-	assert "\n" not in out
-	assert "no changes (2 elements unchanged)" in out
-	assert out.startswith("Snapshot diff ")
+	lines = out.splitlines()
+	assert lines[0].startswith("Snapshot diff ")
+	assert "no changes (2 elements unchanged)" in lines[0]
+	assert lines[-1].startswith("[context: ")
+	assert "diff=False for full snapshot" in lines[-1]
+
+
+def test_default_snapshot_returns_delta_on_cached_repeat_and_false_forces_full(use_page):
+	page = use_page(FakePage(items=[_item("e0", text="Save")]))
+	first = asyncio.run(sb.snapshot())
+	assert "diff fallback: no prior snapshot" in first
+	assert "[context: no baseline yet, 1 snapshots this session]" in first
+	assert "diff=False for full snapshot" not in first
+
+	page.items = [_item("e0", text="Saved")]
+	repeat = asyncio.run(sb.snapshot())
+	assert repeat.startswith("Snapshot diff ")
+	assert "[~] [e0]" in repeat
+	assert "[context: baseline 0s old, 2 snapshots this session | diff=False for full snapshot]" in repeat
+
+	full = asyncio.run(sb.snapshot(diff=False))
+	assert full.startswith("Snapshot ")
+	assert "diff fallback" not in full and "Snapshot diff" not in full
+	assert "[context: baseline 0s old, 3 snapshots this session]" in full
 
 
 def test_first_diff_falls_back_to_full_snapshot(use_page):
@@ -219,6 +241,14 @@ def test_audit_tracks_snapshot_diff_usage_and_output_chars():
 		False,
 		0.1,
 	)
+	auto_delta = sba._extract_call_event(
+		"snapshot",
+		{},
+		"Snapshot diff https://example.test (4ms, vs baseline 3s ago, tab t1, +1/~0/-0 of 1):\n[+] [e0] <button>",
+		False,
+		0.1,
+	)
 	assert "sd" not in plain
 	assert diff["sd"] == 1 and "sdf" not in diff
 	assert fallback["sd"] == 1 and fallback["sdf"] == 1
+	assert auto_delta["sd"] == 1 and "sdf" not in auto_delta
