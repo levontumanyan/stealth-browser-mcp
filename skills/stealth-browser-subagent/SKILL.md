@@ -25,7 +25,7 @@ Give the subagent a self-contained brief specifying:
 1. **Read the schema cheat-sheet once**:
    - Read the server's served `instructions` (or the `instructions://cheatsheet` resource) once instead of reading individual tool `.json` schemas. Some clients mirror this to a local instructions file.
 2. **Pick the execution path**:
-   - **Portal-heavy scripted flows** (multi-page scraping, pagination, statement/bulk downloads) — use the `stealth-browser batch` CLI (see below).
+   - **Portal-heavy scripted flows** (multi-page scraping, pagination, statement/bulk downloads) — use the `stealth-browser job` CLI (see below). Note: `batch()` with parens is the in-conversation tool for multi-step actions; `stealth-browser job` is the file-driven script runner — different surfaces, despite the historic `batch` alias.
    - **Interactive flows** (forms needing judgment, login/2FA/CAPTCHA handoff, exploratory navigation) — drive tools in-context with the steps below. Batch is NOT a default for interactive work: file-only previews cost agent blindness, and in-context driving is already cheap with the delta features live.
 3. **Open and pin an owned tab**:
    - Call `new_tab(url="<target>", block_media=True)` (omit `block_media` when charts, images, or visual verification are needed).
@@ -48,10 +48,10 @@ Give the subagent a self-contained brief specifying:
 
 ## Batch CLI for Portal-Heavy Flows
 
-For multi-page scraping, pagination, or statement/bulk downloads, drive the server with `stealth-browser batch` instead of in-context tool calls:
+For multi-page scraping, pagination, or statement/bulk downloads, drive the server with `stealth-browser job` instead of in-context tool calls:
 
 ```sh
-stealth-browser batch --calls calls.json --out-dir DIR [--preview-chars 600]
+stealth-browser job --calls calls.json --out-dir DIR [--preview-chars 600]
 ```
 
 - `calls.json` is a list of `{"name": <tool>, "args": {...}, "save_as": <file>}` entries; `{"resource": "instructions://cheatsheet"}` entries are also accepted.

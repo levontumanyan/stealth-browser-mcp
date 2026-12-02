@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persistent-stdio MCP batch driver for stealth-browser job runs."""
+"""Persistent-stdio MCP job driver for stealth-browser script runs (batch alias kept for back-compat)."""
 
 __version__ = "0.1.0"
 
@@ -21,7 +21,7 @@ STDERR_TAIL_CHARS = 2000
 
 def _build_arg_parser() -> argparse.ArgumentParser:
 	parser = argparse.ArgumentParser(
-		prog="stealth-browser batch",
+		prog="stealth-browser job",
 		description=(
 			"Run a JSON list of MCP tool/resource calls against one persistent stealth-browser "
 			"stdio server process: every payload goes to disk in --out-dir and only compact "
@@ -229,7 +229,7 @@ class _StdioRpc:
 			{
 				"protocolVersion": PROTOCOL_VERSION,
 				"capabilities": {},
-				"clientInfo": {"name": "stealth-browser-batch", "version": __version__},
+				"clientInfo": {"name": "stealth-browser-job", "version": __version__},
 			},
 		)
 		if "error" in resp:

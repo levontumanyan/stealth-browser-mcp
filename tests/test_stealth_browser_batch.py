@@ -144,9 +144,15 @@ def test_help_exits_zero():
 
 
 def test_help_via_installed_console_script():
+	result = subprocess.run(["uv", "run", "stealth-browser-job", "--help"], capture_output=True, text=True, timeout=120, cwd=str(ROOT))
+	assert result.returncode == 0, result.stderr
+	assert result.stdout.startswith("usage: stealth-browser job")
+
+
+def test_help_via_backcompat_batch_console_script():
 	result = subprocess.run(["uv", "run", "stealth-browser-batch", "--help"], capture_output=True, text=True, timeout=120, cwd=str(ROOT))
 	assert result.returncode == 0, result.stderr
-	assert result.stdout.startswith("usage: stealth-browser batch")
+	assert result.stdout.startswith("usage: stealth-browser job")
 
 
 def test_job_end_to_end_over_stub_server(monkeypatch, tmp_path, capsys):

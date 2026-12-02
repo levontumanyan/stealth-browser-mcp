@@ -20,6 +20,7 @@ dependencies = [
 [project.scripts]
 stealth-browser = "stealth_browser_cli:main"
 stealth-browser-audit = "stealth_browser_audit:main"
+stealth-browser-job = "stealth_browser_batch:main"
 stealth-browser-batch = "stealth_browser_batch:main"
 
 [project.urls]

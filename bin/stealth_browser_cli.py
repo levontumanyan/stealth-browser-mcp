@@ -859,7 +859,7 @@ def _run_cli_fast_path() -> int:
 
 def main() -> None:
 	argv = sys.argv[1:]
-	if argv and argv[0] == "batch":
+	if argv and argv[0] in ("job", "batch"):
 		script_dir = os.path.dirname(os.path.realpath(__file__))
 		if script_dir not in sys.path:
 			sys.path.insert(0, script_dir)
