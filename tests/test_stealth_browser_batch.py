@@ -1,6 +1,8 @@
 import json
+import os
 import subprocess
 import sys
+import time
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -22,6 +24,56 @@ def _load(name: str, path: Path):
 
 
 batch = _load("stealth_browser_batch_test", BATCH_MODULE)
+
+
+def test_server_command_targets_cli_proxy_entry():
+	cmd = batch._server_command()
+	assert cmd[0] == sys.executable
+	assert os.path.basename(cmd[1]) == "stealth_browser_cli.py", "batch must spawn the stdio proxy CLI entry, not the raw server script"
+	assert os.path.isfile(cmd[1])
+
+
+DEAD_SERVER = r'''
+import sys
+print("fatal: stub cannot serve", file=sys.stderr)
+sys.exit(3)
+'''
+
+
+def test_dead_server_fails_fast_with_stderr(monkeypatch, tmp_path, capsys):
+	dead = tmp_path / "dead_server.py"
+	dead.write_text(DEAD_SERVER, encoding="utf-8")
+	monkeypatch.setenv("STUB_PIDS", str(tmp_path / "pids"))
+	monkeypatch.setattr(batch, "_server_command", lambda: [sys.executable, str(dead)])
+	monkeypatch.setattr(batch, "REQUEST_TIMEOUT_S", 300.0)
+	calls_path = tmp_path / "calls.json"
+	calls_path.write_text(json.dumps([{"name": "echo", "args": {}}]), encoding="utf-8")
+	start = time.monotonic()
+	rc = batch.main(["--calls", str(calls_path), "--out-dir", str(tmp_path / "out")])
+	elapsed = time.monotonic() - start
+	assert rc == 2
+	assert elapsed < 30, f"must fail fast, took {elapsed:.1f}s"
+	err = capsys.readouterr().err
+	assert "Server exited with code 3" in err
+	assert "fatal: stub cannot serve" in err
+
+
+def test_hung_server_times_out_with_stderr_tail(monkeypatch, tmp_path, capsys):
+	hung = tmp_path / "hung_server.py"
+	hung.write_text("import sys\nprint('stuck on startup', file=sys.stderr)\nsys.stdin.read()\n", encoding="utf-8")
+	monkeypatch.setenv("STUB_PIDS", str(tmp_path / "pids"))
+	monkeypatch.setattr(batch, "_server_command", lambda: [sys.executable, str(hung)])
+	monkeypatch.setattr(batch, "REQUEST_TIMEOUT_S", 1.0)
+	calls_path = tmp_path / "calls.json"
+	calls_path.write_text(json.dumps([{"name": "echo", "args": {}}]), encoding="utf-8")
+	start = time.monotonic()
+	rc = batch.main(["--calls", str(calls_path), "--out-dir", str(tmp_path / "out")])
+	elapsed = time.monotonic() - start
+	assert rc == 2
+	assert 1.0 <= elapsed < 30
+	err = capsys.readouterr().err
+	assert "Timed out waiting for initialize response after 1.0s" in err
+	assert "stuck on startup" in err
 
 
 STUB_SERVER = r'''

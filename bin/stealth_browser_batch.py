@@ -9,11 +9,14 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 PROTOCOL_VERSION = "2026-07-28"
 REQUEST_TIMEOUT_S = 300.0
 TERMINATE_TIMEOUT_S = 5.0
+POLL_INTERVAL_S = 0.1
+STDERR_TAIL_CHARS = 2000
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -48,7 +51,7 @@ def _non_negative_int(value: str) -> int:
 
 
 def _server_command() -> list[str]:
-	script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "stealth_browser.py")
+	script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "stealth_browser_cli.py")
 	return [sys.executable, script]
 
 
@@ -131,14 +134,28 @@ class _StdioRpc:
 			cmd,
 			stdin=subprocess.PIPE,
 			stdout=subprocess.PIPE,
-			stderr=subprocess.DEVNULL,
+			stderr=subprocess.PIPE,
 		)
 		self.request_timeout = REQUEST_TIMEOUT_S if request_timeout is None else request_timeout
+		self._stderr_lines: list[str] = []
 		self._buf = bytearray()
 		self._pending: dict[int, dict[str, Any]] = {}
 		self._lock = threading.Lock()
 		self._reader = threading.Thread(target=self._read_loop, daemon=True)
 		self._reader.start()
+		self._stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True)
+		self._stderr_reader.start()
+
+	def _drain_stderr(self) -> None:
+		assert self.proc.stderr is not None
+		for raw in iter(self.proc.stderr.readline, b""):
+			self._stderr_lines.append(raw.decode("utf-8", errors="replace"))
+
+	def _stderr_tail(self) -> str:
+		tail = "".join(self._stderr_lines[-20:]).strip()
+		if len(tail) > STDERR_TAIL_CHARS:
+			tail = tail[-STDERR_TAIL_CHARS:]
+		return tail
 
 	def _read_loop(self) -> None:
 		while True:
@@ -162,6 +179,20 @@ class _StdioRpc:
 					waiter["response"] = value
 					waiter["event"].set()
 
+	def _wait_response(self, waiter: dict[str, Any], method: str) -> None:
+		deadline = time.monotonic() + self.request_timeout
+		while not waiter["event"].wait(POLL_INTERVAL_S):
+			if self.proc.poll() is not None:
+				if waiter["event"].wait(POLL_INTERVAL_S):
+					return
+				tail = self._stderr_tail()
+				detail = f"; stderr:\n{tail}" if tail else ""
+				raise RuntimeError(f"Server exited with code {self.proc.returncode} while waiting for {method} response{detail}")
+			if time.monotonic() >= deadline:
+				tail = self._stderr_tail()
+				detail = f"; stderr:\n{tail}" if tail else ""
+				raise TimeoutError(f"Timed out waiting for {method} response after {self.request_timeout}s{detail}")
+
 	def request(self, method: str, params: dict) -> dict:
 		with self._lock:
 			msg_id = max(self._pending.keys(), default=0) + 1
@@ -176,10 +207,12 @@ class _StdioRpc:
 			with self._lock:
 				self._pending.pop(msg_id, None)
 			raise RuntimeError(f"Failed to send {method} request: {exc}") from exc
-		if not waiter["event"].wait(self.request_timeout):
+		try:
+			self._wait_response(waiter, method)
+		except (RuntimeError, TimeoutError):
 			with self._lock:
 				self._pending.pop(msg_id, None)
-			raise TimeoutError(f"Timed out waiting for {method} response after {self.request_timeout}s")
+			raise
 		return waiter["response"]
 
 	def notify(self, method: str, params: Optional[dict] = None) -> None:
@@ -288,7 +321,11 @@ def _write_payload(out_dir: str, filename: str, payload: str) -> str:
 def run_job(calls: list[dict], out_dir: str, preview_chars: int, cmd: list[str]) -> int:
 	rpc = _StdioRpc(cmd)
 	try:
-		rpc.initialize()
+		try:
+			rpc.initialize()
+		except (RuntimeError, TimeoutError, OSError) as exc:
+			print(f"Error: {exc}", file=sys.stderr)
+			return 2
 		exit_code = 0
 		for idx, call in enumerate(calls):
 			display_name = call.get("name") or call.get("resource") or f"call-{idx}"
