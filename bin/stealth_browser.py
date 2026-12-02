@@ -135,7 +135,7 @@ async def _lifespan(_app):
 STEALTH_BROWSER_CHEATSHEET = (
 	"The browser runs headed in the background by default and never steals focus. Use wait_for_human() for interactive login/2FA/CAPTCHA — it only sends a macOS notification naming the tab; never call set_headless() unless the user asks.\n"
 	"Use this cheat-sheet instead of reading individual tool schemas; prefer snapshot(filter=...)/extract()/batch() over evaluate_js(). tab=-1 targets active tab (or index / stable 'tN').\n"
-	"On repeat snapshots of the same page after clicks/filters/typing, call snapshot(diff=True) to get only [+]/[~]/[-] changes; it falls back to a full snapshot after navigation, reload, scope change, or a large rewrite.\n"
+	"On repeat snapshots of the same page after clicks/filters/typing, the server returns only [+]/[~]/[-] deltas automatically (per client session + tab); pass snapshot(diff=False) for a full snapshot, and expect a full snapshot with a short 'diff fallback:' note after navigation, reload, scope change, or a large rewrite.\n"
 	"The delta cache is per client session: take the baseline snapshot and all diff/snap_diff calls in the same session; a fresh session legitimately falls back with 'diff fallback: no prior snapshot'.\n"
 	"Always call wait_for_human() (not set_headless churn) whenever a flow hits login/2FA/CAPTCHA/MFA.\n"
 	"- status() | new_tab(url='about:blank', block_media=None) | switch_tab(tab=0) | close_tab(tab=-1)\n"
@@ -144,17 +144,17 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"- navigate(url, block_media=None, new_tab=False, tab=-1, timeout_ms=30000, wait_until='domcontentloaded')\n"
 	"- wait_for(selector='', text='', url_contains='', state='visible', timeout_ms=15000, tab=-1)\n"
 	"- wait_for_human(reason='...', url_contains='', url_not_contains='', selector='', timeout_s=180, poll_interval_s=1.5, notify=True, tab=-1)\n"
-	"- snapshot(selector='body', max_elements=80, tab=-1, include_shadow=True, include_iframes=True, include_hrefs=False, filter='', viewport_only=False, max_length=8000, diff=False) — pass include_hrefs=True for link URLs; diff=True for a delta against the last snapshot on this tab\n"
+	"- snapshot(selector='body', max_elements=80, tab=-1, include_shadow=True, include_iframes=True, include_hrefs=False, filter='', viewport_only=False, max_length=8000, diff=True) — pass include_hrefs=True for link URLs; repeats return a delta with a self-describing header, diff=False for a full snapshot\n"
 	"  Refs are stable per document (surviving nodes keep their eN) but sparse/non-positional: e3 may appear after e7. Re-snapshot after navigation or reload.\n"
 	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='')\n"
 	"- extract(container_selector, fields={k:'text:.sel'|'@attr .sel'|'html:.sel'}, limit=20, include_shadow=True, include_iframes=True, tab=-1, max_length=8000)\n"
 	"  For form/input values: extract('#form', fields={'price': '@value #priceInput', 'agree': '@checked #agree'}) — do NOT use evaluate_js.\n"
-	"- click(selector='', ref='', text='', force=False, tab=-1, timeout_ms=5000, snap_diff=False)\n"
-	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='', snap_diff=False)\n"
+	"- click(selector='', ref='', text='', force=False, tab=-1, timeout_ms=5000, snap_diff=True)\n"
+	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='', snap_diff=True)\n"
 	"- press_key(key, tab=-1) | scroll(direction='down', amount=600, tab=-1) | screenshot(save_path='', tab=-1, full_page=False, selector='', ref='', annotate=False)\n"
-	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'select_option'|'set_checked'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1, snap_diff=False)\n"
+	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'select_option'|'set_checked'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1, snap_diff=True)\n"
 	"  Form writes: {action:'set_checked', state:true|false} checks/unchecks checkboxes and radios; {action:'select_option'|'select', value} selects in native <select> AND custom aria comboboxes/listboxes (opens, filters by text, clicks the option). Never evaluate_js to write form state.\n"
-	"  After a state-changing action on a page you already snapshotted, prefer snap_diff=True over a separate snapshot(diff=True) follow-up: it appends only the delta ([+]/[~]/[-] or 'no changes') in the same round trip. batch emits one combined delta after its last step. Off by default; skipped with a short note naming the reason (no cached snapshot, unstable page / large rewrite, url or scope changed).\n"
+	"  After a state-changing action on a page you already snapshotted, the action response appends the delta ([+]/[~]/[-] or 'no changes') by default — one combined delta after batch's last step. snap_diff=False disables. Skipped with a short note naming the reason (no cached snapshot in this session, unstable page / large rewrite, url or scope changed).\n"
 	"- evaluate_js(expression='', tab=-1, timeout_ms=15000, script='', max_length=8000, main_world=False)\n"
 	"- fetch(url, method='GET', headers=None, body=None, response_type='auto', tab=-1, timeout_ms=15000, save_path='', max_length=8000)\n"
 	"- state(framework='auto', selector='', tab=-1, max_length=8000) | set_media(enable_media=True, tab=-1) | set_animations(enabled=False, persist=True)\n"
@@ -3437,6 +3437,7 @@ class CachedSnapshot:
 	doc_id: Optional[str]
 	scope: tuple
 	entries: dict[str, SnapshotEntry]
+	captured_at: float = 0.0
 
 
 @dataclass
@@ -3451,6 +3452,7 @@ class SnapshotDelta:
 
 
 _SNAPSHOT_DIFF_CACHE: collections.OrderedDict[tuple[str, str], CachedSnapshot] = collections.OrderedDict()
+_SNAPSHOT_SESSION_COUNTS: dict[tuple[str, str], int] = {}
 _SNAPSHOT_DIFF_CACHE_MAX = 256
 _SNAPSHOT_DIFF_MAX_RATIO = 0.70
 _SNAPSHOT_DIFF_MIN_CHARS = 240
@@ -3514,7 +3516,8 @@ def snapshot_cache_put(key: tuple[str, str], entry: CachedSnapshot) -> None:
 	_SNAPSHOT_DIFF_CACHE[key] = entry
 	_SNAPSHOT_DIFF_CACHE.move_to_end(key)
 	while len(_SNAPSHOT_DIFF_CACHE) > _SNAPSHOT_DIFF_CACHE_MAX:
-		_SNAPSHOT_DIFF_CACHE.popitem(last=False)
+		evicted = _SNAPSHOT_DIFF_CACHE.popitem(last=False)
+		_SNAPSHOT_SESSION_COUNTS.pop(evicted[0], None)
 
 
 def snapshot_cache_clear(
@@ -3528,6 +3531,7 @@ def snapshot_cache_clear(
 	]
 	for key in keys:
 		_SNAPSHOT_DIFF_CACHE.pop(key, None)
+		_SNAPSHOT_SESSION_COUNTS.pop(key, None)
 	return len(keys)
 
 
@@ -3593,6 +3597,24 @@ async def _read_snapshot_doc_id(page: Page) -> Optional[str]:
 	return None
 
 
+def _snapshot_baseline_age(cached: Optional[CachedSnapshot]) -> Optional[int]:
+	if cached is None or not cached.captured_at:
+		return None
+	return max(0, int(time.time() - cached.captured_at))
+
+
+def _snapshot_context_trailer(
+	key: tuple[str, str],
+	prior: Optional[CachedSnapshot],
+	*,
+	delta: bool,
+) -> str:
+	age = _snapshot_baseline_age(prior)
+	base = f"baseline {age}s old" if age is not None else "no baseline yet"
+	hint = " | diff=False for full snapshot" if delta else ""
+	return f"[context: {base}, {_SNAPSHOT_SESSION_COUNTS.get(key, 0)} snapshots this session{hint}]"
+
+
 def _render_snapshot_output(
 	elements: list[dict],
 	url_str: str,
@@ -3603,10 +3625,12 @@ def _render_snapshot_output(
 	max_length: int,
 	note: str = "",
 	filter_str: str = "",
+	trailer: str = "",
 ) -> str:
 	if not elements:
 		filter_note = f" matching '{filter_str}'" if filter_str else ""
-		return f"No interactive elements found{filter_note} on {url_str} ({elapsed_ms}ms){note}"
+		out = f"No interactive elements found{filter_note} on {url_str} ({elapsed_ms}ms){note}"
+		return f"{out}\n{trailer}" if trailer else out
 
 	rows = [_format_snapshot_row(el, idx, include_hrefs=include_hrefs) for idx, el in enumerate(elements)]
 	total_label = f"{total_matched}+" if total_capped else str(total_matched)
@@ -3614,7 +3638,7 @@ def _render_snapshot_output(
 
 	if max_length > 0:
 		kept: list[str] = []
-		header_reserve = len(f"Snapshot {url_str} ({elapsed_ms}ms, showing {len(rows)} of {total_label} items):") + len(footer) + 2
+		header_reserve = len(f"Snapshot {url_str} ({elapsed_ms}ms, showing {len(rows)} of {total_label} items):") + len(footer) + 2 + len(trailer) + 1
 		budget = max(120, max_length - header_reserve)
 		cur = 0
 		for row in rows:
@@ -3631,6 +3655,8 @@ def _render_snapshot_output(
 	lines = [header] + rows
 	if is_partial:
 		lines.append(footer)
+	if trailer:
+		lines.append(trailer)
 	return "\n".join(lines)
 
 
@@ -3652,12 +3678,18 @@ async def capture_snapshot_diff(
 	fallback_to_full: bool = True,
 	started_at: Optional[float] = None,
 	skip_reason_out: Optional[list[str]] = None,
+	with_context: bool = False,
 ) -> Optional[str]:
 	"""Capture a snapshot, cache it per (client_key, tab_id), and emit a ref-keyed delta when diff=True. fallback_to_full=False returns None instead of a full snapshot on fallback."""
 	started = started_at if started_at is not None else time.perf_counter()
 	key = snapshot_cache_key(client_key, tab_id or snapshot_tab_id(page))
 	scope = snapshot_scope(selector, filter, viewport_only, include_shadow, include_iframes, include_hrefs, max_elements)
 	cached = snapshot_cache_get(key)
+	prior = cached
+	prior_count = _SNAPSHOT_SESSION_COUNTS.get(key, 0) + 1
+	_SNAPSHOT_SESSION_COUNTS[key] = prior_count
+	trailer = _snapshot_context_trailer(key, prior, delta=False) if with_context else ""
+	trailer_delta = _snapshot_context_trailer(key, prior, delta=True) if with_context else ""
 	try:
 		try:
 			raw = await _evaluate_with_nav_retry(
@@ -3710,6 +3742,7 @@ async def capture_snapshot_diff(
 			doc_id=doc_id,
 			scope=scope,
 			entries=normalize_snapshot_entries(elements),
+			captured_at=time.time(),
 		)
 		snapshot_cache_put(key, current)
 
@@ -3719,8 +3752,9 @@ async def capture_snapshot_diff(
 			return _render_snapshot_output(
 				elements, url_str, elapsed_ms, total_matched, total_capped, include_hrefs, max_length,
 				filter_str=filter,
+				trailer=trailer,
 			)
-
+		trailer_out = trailer_delta
 		delta = compute_snapshot_delta(cached, current, include_hrefs=include_hrefs)
 		reason = snapshot_diff_fallback_reason(cached, current, delta)
 		if reason is not None:
@@ -3738,17 +3772,22 @@ async def capture_snapshot_diff(
 				max_length,
 				note=f", diff fallback: {reason}",
 				filter_str=filter,
+				trailer=trailer,
 			)
 		if not delta.lines:
-			return f"{prefix}Snapshot diff {url_str} ({elapsed_ms}ms): no changes ({delta.unchanged} elements unchanged)"
+			out = f"{prefix}Snapshot diff {url_str} ({elapsed_ms}ms): no changes ({delta.unchanged} elements unchanged)"
+			return f"{out}\n{trailer_out}" if trailer_out else out
+		age = _snapshot_baseline_age(cached)
+		age_str = f"{age}s ago" if age is not None else "just now"
 		header = (
 			f"{prefix}Snapshot diff {url_str} "
-			f"({elapsed_ms}ms, +{delta.added}/~{delta.changed}/-{delta.removed} of {len(current.entries)}):"
+			f"({elapsed_ms}ms, vs baseline {age_str}, tab {tab_id}, +{delta.added}/~{delta.changed}/-{delta.removed} of {len(current.entries)}):"
 		)
 		lines = delta.lines
-		if max_length > 0 and sum(len(line) + 1 for line in lines) + len(header) + 1 > max_length:
+		trailer_len = len(trailer_out) + 1 if trailer_out else 0
+		if max_length > 0 and sum(len(line) + 1 for line in lines) + len(header) + 1 + trailer_len > max_length:
 			kept: list[str] = []
-			budget = max(120, max_length - len(header) - 1)
+			budget = max(120, max_length - len(header) - 1 - trailer_len)
 			used = 0
 			for line in lines:
 				if kept and used + len(line) + 1 > budget:
@@ -3756,7 +3795,8 @@ async def capture_snapshot_diff(
 				kept.append(line)
 				used += len(line) + 1
 			lines = kept + ["... [delta truncated]"]
-		return "\n".join([header] + lines)
+		out = "\n".join([header] + lines)
+		return f"{out}\n{trailer_out}" if trailer_out else out
 	except Exception as exc:
 		return f"Error capturing snapshot: {_format_playwright_error(exc)}"
 
@@ -3898,10 +3938,10 @@ async def snapshot(
 	filter: str = "",
 	viewport_only: bool = False,
 	max_length: int = _DEFAULT_OUTPUT_MAX_CHARS,
-	diff: bool = False,
+	diff: bool = True,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""List visible interactive elements with refs (e0, e1, ...) across DOM, Shadow DOM, and same-origin iframes. Use filter/viewport_only to narrow; include_hrefs=True to show link URLs. Refs are stable for the document lifetime and reused across calls, so they are sparse and non-positional: do not assume e3 sits above e7. Reuse a ref only while its element survives; take a new snapshot after navigation or reload. diff=True returns only [+]/[~]/[-] changes since the last snapshot on this tab."""
+	"""List visible interactive elements with refs (e0, e1, ...) across DOM, Shadow DOM, and same-origin iframes. Use filter/viewport_only to narrow; include_hrefs=True to show link URLs. Refs are stable for the document lifetime and reused across calls, so they are sparse and non-positional: do not assume e3 sits above e7. Reuse a ref only while its element survives; take a new snapshot after navigation or reload. By default (diff=True) a repeat snapshot on this tab returns only [+]/[~]/[-] changes since the last snapshot; cold cache, navigation, scope change, or a large rewrite falls back to a full snapshot with a short note. Pass diff=False to force a full snapshot."""
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
@@ -3919,6 +3959,7 @@ async def snapshot(
 			max_length=max_length,
 			diff=diff,
 			started_at=t0,
+			with_context=True,
 		)
 	except Exception as exc:
 		return f"Error capturing snapshot: {_format_playwright_error(exc)}"
@@ -3929,10 +3970,10 @@ async def snapshot(
 async def batch(
 	actions: list[dict],
 	tab: Union[int, str] = -1,
-	snap_diff: bool = False,
+	snap_diff: bool = True,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, select_option, set_checked, press, wait_for, sleep, evaluate (fields: selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms). Set snap_diff=True to append one combined snapshot delta after the last step."""
+	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, select_option, set_checked, press, wait_for, sleep, evaluate (fields: selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms). By default (snap_diff=True) appends one combined snapshot delta after the last step when a cached baseline exists; pass snap_diff=False to disable."""
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
@@ -4343,10 +4384,10 @@ async def click(
 	force: bool = False,
 	tab: Union[int, str] = -1,
 	timeout_ms: int = 5000,
-	snap_diff: bool = False,
+	snap_diff: bool = True,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Click an element by CSS selector, snapshot ref ('e12' or '@e12'), or visible text. Set force=True to bypass pointer-interception overlays; snap_diff=True appends an inline snapshot delta."""
+	"""Click an element by CSS selector, snapshot ref ('e12' or '@e12'), or visible text. Set force=True to bypass pointer-interception overlays. By default (snap_diff=True) appends an inline snapshot delta when a cached baseline exists; pass snap_diff=False to disable."""
 	sel_clean = (selector or "").strip()
 	ref_clean = _normalize_ref(ref)
 	if not (sel_clean or ref_clean or text):
@@ -4385,10 +4426,10 @@ async def type(
 	tab: Union[int, str] = -1,
 	timeout_ms: int = 5000,
 	ref: str = "",
-	snap_diff: bool = False,
+	snap_diff: bool = True,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Type text into an input/textarea by CSS selector or snapshot ref ('e3' or '@e3'). snap_diff=True appends an inline snapshot delta."""
+	"""Type text into an input/textarea by CSS selector or snapshot ref ('e3' or '@e3'). By default (snap_diff=True) appends an inline snapshot delta when a cached baseline exists; pass snap_diff=False to disable."""
 	sel_clean = (selector or "").strip()
 	ref_clean = _normalize_ref(ref)
 	if not (sel_clean or ref_clean):

@@ -860,7 +860,8 @@ def _extract_call_event(
 		srows = len(SNAPSHOT_ROW_RE.findall(body))
 		if srows:
 			ev["sr"] = srows
-		if str(raw_args.get("diff", "")).lower() in ("1", "true"):
+		is_delta_output = body.startswith("Snapshot diff ")
+		if str(raw_args.get("diff", "")).lower() in ("1", "true") or is_delta_output:
 			ev["sd"] = 1
 			if "diff fallback:" in body:
 				ev["sdf"] = 1

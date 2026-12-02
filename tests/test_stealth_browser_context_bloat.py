@@ -87,10 +87,10 @@ def test_snapshot_compact_cap_and_total_matched(sb, monkeypatch):
 	assert "href=" not in out
 
 	out_filtered = asyncio.run(sb.snapshot(filter="statement", viewport_only=True, include_hrefs=True))
-	_, payload = page.evaluate.await_args_list[-2].args
-	assert payload["filter"] == "statement"
-	assert payload["viewportOnly"] is True
-	assert payload["includeHrefs"] is True
+	snap_payloads = [c.args[1] for c in page.evaluate.await_args_list if c.args and c.args[0] == sb._SNAPSHOT_JS]
+	assert snap_payloads[-1]["filter"] == "statement"
+	assert snap_payloads[-1]["viewportOnly"] is True
+	assert snap_payloads[-1]["includeHrefs"] is True
 	assert "href=/account/item/0" in out_filtered
 
 	page_long_url = FakePage(url="https://portal.example/auth?" + "p=" + "z" * 600)
