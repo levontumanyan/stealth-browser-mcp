@@ -42,14 +42,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--baseline", type=Path, help="Scorecard JSON to diff audit counters against")
     parser.add_argument("--save-baseline", type=Path, help="Also write this run's scorecard to PATH as the new baseline")
     parser.add_argument("--keep-transcript", action="store_true", help="Print the full subagent reply before the verdict")
+    parser.add_argument("--model", help="opencode run --model override (defaults to opencode config default)")
     return parser.parse_args()
 
 
-def run_subagent(prompt: str, timeout: int) -> tuple[str, str]:
+def run_subagent(prompt: str, timeout: int, model: str | None) -> tuple[str, str]:
     cmd = [
         "opencode", "run", "--format", "json", "--auto", "--archived",
         "--title", "stealth-browser-e2e", prompt,
     ]
+    if model:
+        cmd[2:2] = ["--model", model]
     proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(f"opencode run failed (rc={proc.returncode}): {proc.stderr[-2000:]}")
@@ -97,9 +100,29 @@ def parse_report(reply: str) -> dict:
     return report
 
 
+def child_sessions(parent_id: str) -> list[str]:
+    import glob
+    import sqlite3
+    child_ids: list[str] = []
+    for db_path in glob.glob(str(Path.home() / ".local" / "share" / "opencode" / "opencode*.db")):
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        except sqlite3.Error:
+            continue
+        try:
+            rows = con.execute("SELECT id FROM session_v2 WHERE parent_id = ?", (parent_id,)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            con.close()
+        child_ids.extend(row[0] for row in rows)
+    return child_ids
+
+
 def audit_session(session_id: str) -> dict:
+    ids = ",".join([session_id, *child_sessions(session_id)])
     proc = subprocess.run(
-        [str(AUDIT), "--session", session_id, "--json"],
+        [str(AUDIT), "--session", ids, "--json"],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -144,7 +167,7 @@ def main() -> int:
 
     print(f"Dispatching subagent (prompt sha256 {prompt_sha[:12]}, timeout {args.timeout}s)...", flush=True)
     try:
-        session_id, reply = run_subagent(prompt, args.timeout)
+        session_id, reply = run_subagent(prompt, args.timeout, args.model)
     except subprocess.TimeoutExpired:
         print(f"FAIL: subagent exceeded {args.timeout}s", file=sys.stderr)
         return 2
@@ -188,7 +211,7 @@ def main() -> int:
     if args.baseline:
         base = json.loads(args.baseline.read_text())
         for key in ("audit_hard_errors", "evaluate_js_calls", "mcp_timeouts_3m"):
-            base_val, run_val = base.get(key, 0), scorecard[key]
+            base_val, run_val = base.get(key, 0), scorecard.get(key, 0)
             if run_val > base_val:
                 passed = False
                 print(f"  [FAIL] baseline regression {key}: {run_val} > {base_val}")
