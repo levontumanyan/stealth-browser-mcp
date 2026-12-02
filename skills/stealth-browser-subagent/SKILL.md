@@ -24,13 +24,16 @@ Give the subagent a self-contained brief specifying:
 
 1. **Read the schema cheat-sheet once**:
    - Read the server's served `instructions` (or the `instructions://cheatsheet` resource) once instead of reading individual tool `.json` schemas. Some clients mirror this to a local instructions file.
-2. **Open and pin an owned tab**:
+2. **Pick the execution path**:
+   - **Portal-heavy scripted flows** (multi-page scraping, pagination, statement/bulk downloads) — use the `stealth-browser batch` CLI (see below).
+   - **Interactive flows** (forms needing judgment, login/2FA/CAPTCHA handoff, exploratory navigation) — drive tools in-context with the steps below. Batch is NOT a default for interactive work: file-only previews cost agent blindness, and in-context driving is already cheap with the delta features live.
+3. **Open and pin an owned tab**:
    - Call `new_tab(url="<target>", block_media=True)` (omit `block_media` when charts, images, or visual verification are needed).
    - Record the returned `tab_id=tN` and pass `tab="tN"` on every subsequent `stealth-browser` call. Never switch to or modify other open tabs.
-3. **Hand off gates cleanly without stealing focus**:
+4. **Hand off gates cleanly without stealing focus**:
    - Chromium runs headed in the background by default and never takes focus; never call `set_headless()` unless explicitly asked.
    - If login, 2FA, or CAPTCHA blocks progress, call `wait_for_human(reason="<action needed>", url_contains="<post-auth path>", tab="tN")` (or `selector=...` / `url_not_contains=...`). It sends a macOS notification naming the tab (switching to headed only if the browser currently runs headless) and resumes once the condition matches.
-4. **Prefer structured, compact, low-roundtrip tools**:
+5. **Prefer structured, compact, low-roundtrip tools**:
    - `extract(container_selector=..., fields={...}, tab="tN")` for repeated cards, listings, table rows, or reading form input values (`fields={"price": "@value #priceInput"}`) instead of `evaluate_js`.
    - `state(tab="tN")` for Next.js, Nuxt, Redux, React Fiber, Vue, Apollo, or React Query in-memory stores.
    - `snapshot(tab="tN")` (with optional `filter="..."` and/or `viewport_only=True` to narrow interactive refs `e0`, `e1`), followed by `batch(actions=[...], tab="tN")` for multi-step clicks/fills. The snapshot delta cache is per client session and tab: take the baseline `snapshot` once per owned tab, then use `diff=True` / `snap_diff=True` within the same session; a `diff fallback: no prior snapshot` note on a fresh client session just means no baseline was taken yet — it is not a failure or a sign that diffing is unavailable.
@@ -38,6 +41,20 @@ Give the subagent a self-contained brief specifying:
    - `fetch(url=..., save_path=..., tab="tN")` for authenticated JSON APIs or binary/PDF/blob downloads directly to disk.
    - `evaluate_js(expression=..., tab="tN")` for targeted DOM reads; pass `main_world=True` only for custom page-world globals not covered by `state()`.
    - `wait_for(selector=..., text=..., url_contains=..., tab="tN")` instead of JS polling loops.
-5. **Clean up and report concisely**:
+6. **Clean up and report concisely**:
    - Call `close_tab(tab="tN")` when finished (skip only if the user explicitly asked to keep the tab open). Never call `close_browser` (and avoid `restart_browser` or `set_headless` unless explicitly asked) — the shared daemon serves sibling agents and parent sessions.
    - Return only the distilled structured data, action confirmation, and any saved file paths.
+
+## Batch CLI for Portal-Heavy Flows
+
+For multi-page scraping, pagination, or statement/bulk downloads, drive the server with `stealth-browser batch` instead of in-context tool calls:
+
+```sh
+stealth-browser batch --calls calls.json --out-dir DIR [--preview-chars 600]
+```
+
+- `calls.json` is a list of `{"name": <tool>, "args": {...}, "save_as": <file>}` entries; `{"resource": "instructions://cheatsheet"}` entries are also accepted.
+- One persistent stdio server process serves the whole job, so per-(client, tab) snapshot state (e.g. `snapshot(diff=True)` baselines) survives across the job's calls — sequence your calls accordingly (full snapshot first, then diffs).
+- Every payload is written under `--out-dir`; each call prints one JSON line `{"name", "ok", "file", "len", "preview"}` with the preview truncated to `--preview-chars` — raw DOM never reaches agent context.
+- Read only the printed previews and selectively `Read` saved files that matter; do not dump file contents wholesale into context.
+- Not for interactive flows (login/2FA/CAPTCHA handoff, judgment-dependent forms) — use the in-context workflow above for those.

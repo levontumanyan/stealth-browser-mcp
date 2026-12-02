@@ -858,6 +858,14 @@ def _run_cli_fast_path() -> int:
 
 
 def main() -> None:
+	argv = sys.argv[1:]
+	if argv and argv[0] == "batch":
+		script_dir = os.path.dirname(os.path.realpath(__file__))
+		if script_dir not in sys.path:
+			sys.path.insert(0, script_dir)
+		import stealth_browser_batch
+
+		raise SystemExit(stealth_browser_batch.main(argv[1:]))
 	if _is_cli_fast_path():
 		raise SystemExit(_run_cli_fast_path())
 	script_dir = os.path.dirname(os.path.realpath(__file__))
