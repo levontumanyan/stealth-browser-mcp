@@ -29,6 +29,12 @@ class FakeLocator:
 		self.type = AsyncMock()
 		self.press = AsyncMock()
 		self.select_option = AsyncMock()
+		self.set_checked = AsyncMock()
+		self.check = AsyncMock()
+		self.uncheck = AsyncMock()
+		self.evaluate = AsyncMock(side_effect=Exception("evaluate not stubbed"))
+		self.get_attribute = AsyncMock(return_value=None)
+		self.text_content = AsyncMock(return_value="")
 		self.wait_for = AsyncMock()
 		self.screenshot = AsyncMock()
 		self.nth_children: dict[int, FakeLocator] = {}
@@ -57,13 +63,13 @@ class FakeFrame:
 		self._texts = texts or {}
 		self.locator_calls: list[str] = []
 
-	def locator(self, selector: str) -> FakeLocator:
+	def locator(self, selector: str, **kwargs) -> FakeLocator:
 		self.locator_calls.append(selector)
 		if selector not in self._locators:
 			self._locators[selector] = FakeLocator(count=0)
 		return self._locators[selector]
 
-	def get_by_role(self, role: str, name: str = "") -> FakeLocator:
+	def get_by_role(self, role: str, name: str = "", **kwargs) -> FakeLocator:
 		return self._roles.get((role, name), FakeLocator(count=0))
 
 	def get_by_text(self, text: str) -> FakeLocator:
@@ -81,6 +87,7 @@ class FakePage(FakeFrame):
 		self.screenshot = AsyncMock()
 		self.keyboard = MagicMock()
 		self.keyboard.press = AsyncMock()
+		self.keyboard.type = AsyncMock()
 
 	async def title(self) -> str:
 		return self._title
@@ -287,6 +294,7 @@ def test_batch_supports_ref_force_and_backwards_compat(patch_page):
 	loc_e2 = FakeLocator(count=1)
 	loc_e3 = FakeLocator(count=1)
 	loc_e4 = FakeLocator(count=1)
+	loc_e4.evaluate = AsyncMock(return_value="SELECT")
 	loc_e5 = FakeLocator(count=1)
 	loc_css = FakeLocator(count=1)
 	page = FakePage(
@@ -330,6 +338,7 @@ def test_batch_supports_ref_force_and_backwards_compat(patch_page):
 	loc_e3.type.assert_awaited_once_with("bob", timeout=4000)
 	loc_e3.press.assert_awaited_once_with("Enter")
 	loc_e4.select_option.assert_awaited_once_with("CA", timeout=4000, force=True)
+	loc_e4.evaluate.assert_awaited_once()
 	loc_e5.wait_for.assert_awaited_once_with(state="visible", timeout=1500)
 	loc_css.click.assert_awaited_once_with(timeout=2000)
 
@@ -387,3 +396,157 @@ def test_screenshot_annotate_auto_snapshots_and_always_cleans_up(patch_page):
 	res_err = asyncio.run(sb.screenshot(save_path="/tmp/fail.png", annotate=True))
 	assert "Error taking screenshot: disk full" in res_err
 	assert calls[-1] == "remove"
+
+
+def test_batch_set_checked_input_and_missing_target(patch_page):
+	loc = FakeLocator(count=1)
+	loc2 = FakeLocator(count=1)
+	page = FakePage(locators={"#terms": loc, "#promo": loc2})
+	patch_page(page)
+
+	out = asyncio.run(
+		sb.batch(
+			[
+				{"action": "set_checked", "selector": "#terms", "state": True},
+				{"action": "set_checked", "selector": "#promo", "state": False},
+				{"action": "set_checked"},
+			]
+		)
+	)
+
+	assert "Batch completed (3 steps" in out
+	assert "[0] set_checked '#terms' -> True: OK" in out
+	assert "[1] set_checked '#promo' -> False: OK" in out
+	assert "[2] set_checked: SKIPPED" in out
+	loc.set_checked.assert_awaited_once_with(True, timeout=4000, force=False)
+	loc2.set_checked.assert_awaited_once_with(False, timeout=4000, force=False)
+
+
+def test_batch_set_checked_defaults_to_true_and_ref(patch_page):
+	loc = FakeLocator(count=1)
+	page = FakePage(locators={'[data-sb-ref="e9"]': loc})
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "set_checked", "ref": "e9", "timeout_ms": 1500}]))
+	assert "[0] set_checked ref 'e9' -> True: OK" in out
+	loc.set_checked.assert_awaited_once_with(True, timeout=1500, force=False)
+
+
+def test_batch_set_checked_aria_widget_fallback_click(patch_page):
+	loc = FakeLocator(count=1)
+	loc.evaluate = AsyncMock(side_effect=[False, True])
+	loc.set_checked = AsyncMock(side_effect=Exception("Not an <input>, <textarea>, <select> or [contenteditable] element"))
+	page = FakePage(locators={"#consent": loc})
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "set_checked", "selector": "#consent", "state": True}]))
+	assert "[0] set_checked '#consent' -> True: OK (aria widget, clicked)" in out
+	loc.click.assert_awaited_once_with(timeout=4000, force=False)
+
+
+def test_batch_set_checked_aria_widget_already_in_state(patch_page):
+	loc = FakeLocator(count=1)
+	loc.set_checked = AsyncMock(side_effect=Exception("Not a checkbox"))
+	loc.evaluate = AsyncMock(return_value=True)
+	page = FakePage(locators={"#consent": loc})
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "set_checked", "selector": "#consent", "state": True}]))
+	assert "[0] set_checked '#consent' -> True: OK (already in state)" in out
+	loc.click.assert_not_awaited()
+
+
+def test_batch_set_checked_aria_widget_unreadable_state_fails(patch_page):
+	loc = FakeLocator(count=1)
+	loc.set_checked = AsyncMock(side_effect=Exception("Not a checkbox"))
+	loc.evaluate = AsyncMock(return_value=None)
+	page = FakePage(locators={"#consent": loc})
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "set_checked", "selector": "#consent", "state": True}]))
+	assert "Batch failed at step [0]" in out
+	loc.click.assert_not_awaited()
+
+
+def test_batch_select_option_alias_native(patch_page):
+	loc = FakeLocator(count=1)
+	loc.evaluate = AsyncMock(return_value="SELECT")
+	page = FakePage(locators={"#state": loc})
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "select_option", "selector": "#state", "value": "CA"}]))
+	assert "[0] select_option '#state' option 'CA': OK" in out
+	loc.select_option.assert_awaited_once_with("CA", timeout=4000, force=False)
+
+
+def test_batch_select_custom_dropdown_clicks_visible_option(patch_page):
+	loc = FakeLocator(count=1)
+	loc.get_attribute = AsyncMock(return_value="false")
+	option_loc = FakeLocator(count=1)
+	page = FakePage(
+		locators={"#combobox": loc},
+		roles={("option", "California"): option_loc},
+	)
+	page._locators['[role="option"], [role="menuitem"]'] = FakeLocator(count=0)
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "select_option", "selector": "#combobox", "value": "California"}]))
+	assert "[0] select_option '#combobox' option 'California': OK (custom dropdown, option clicked, collapsed)" in out
+	loc.click.assert_awaited_once_with(timeout=4000, force=False)
+	option_loc.nth_children[0].click.assert_awaited_once_with(timeout=4000, force=False)
+	page.keyboard.type.assert_not_awaited()
+
+
+def test_batch_select_custom_dropdown_already_open_no_click(patch_page):
+	loc = FakeLocator(count=1)
+	loc.get_attribute = AsyncMock(side_effect=["true", "false"])
+	option_loc = FakeLocator(count=1)
+	page = FakePage(locators={"#combobox": loc}, roles={("option", "Option A"): option_loc})
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "select", "selector": "#combobox", "value": "Option A"}]))
+	assert "OK (custom dropdown, option clicked, collapsed)" in out
+	loc.click.assert_not_awaited()
+
+
+def test_batch_select_custom_dropdown_type_to_filter(patch_page):
+	loc = FakeLocator(count=1)
+	loc.get_attribute = AsyncMock(return_value="false")
+	page = FakePage(locators={"#combobox": loc}, roles={("option", "California"): FakeLocator(count=0)})
+	page._locators['[role="option"], [role="menuitem"]'] = FakeLocator(count=0)
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "select_option", "selector": "#combobox", "value": "California"}]))
+	assert "[0] select_option '#combobox' option 'California': OK (custom dropdown, keyboard-selected, collapsed)" in out
+	page.keyboard.type.assert_awaited_once_with("California", timeout=4000)
+	page.keyboard.press.assert_awaited_once_with("Enter")
+
+
+def test_batch_select_custom_dropdown_unverified_keyboard_path_errors(patch_page):
+	loc = FakeLocator(count=1)
+	loc.get_attribute = AsyncMock(return_value=None)
+	loc.text_content = AsyncMock(return_value="")
+	page = FakePage(locators={"#combobox": loc}, roles={("option", "California"): FakeLocator(count=0)})
+	page._locators['[role="option"], [role="menuitem"]'] = FakeLocator(count=0)
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "select_option", "selector": "#combobox", "value": "California"}]))
+	assert "Batch failed at step [0]" in out
+	assert "no option matched 'California'" in out
+	loc.click.assert_awaited_once_with(timeout=4000, force=False)
+	page.keyboard.press.assert_awaited_once_with("Enter")
+
+
+def test_batch_select_custom_dropdown_unverified_option_click_errors(patch_page):
+	loc = FakeLocator(count=1)
+	loc.get_attribute = AsyncMock(return_value="true")
+	loc.text_content = AsyncMock(return_value="Pick something")
+	option = FakeLocator(count=1)
+	option.get_attribute = AsyncMock(return_value="false")
+	page = FakePage(locators={"#combobox": loc}, roles={("option", "California"): option})
+	patch_page(page)
+
+	out = asyncio.run(sb.batch([{"action": "select_option", "selector": "#combobox", "value": "California"}]))
+	assert "Batch failed at step [0]" in out
+	assert "no option matched 'California'" in out
+	option.nth_children[0].click.assert_awaited_once_with(timeout=4000, force=False)

@@ -41,3 +41,4 @@ The server delivers a tool cheat-sheet as its `instructions` and via `instructio
 - `fetch(...)` for authenticated JSON APIs and direct-to-disk downloads.
 - `wait_for(...)` instead of JS polling loops.
 - `evaluate_js(...)` only for targeted reads not covered by `snapshot`/`extract`/`get_content`; `main_world=True` only for page-world globals.
+- Form writes via `batch`: `set_checked` for checkboxes/radios, `select_option`/`select` for dropdowns (native `<select>` and custom aria comboboxes/listboxes). Never evaluate_js to write form state.
