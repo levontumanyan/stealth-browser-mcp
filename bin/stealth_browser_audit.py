@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 SCHEMA_VERSION = 1
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 SUMMARY_DB = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
@@ -96,10 +96,12 @@ STEALTH_OPENCODE_RE = re.compile(
 NESTED_EXECUTE_RE = re.compile(r'tools\[\s*["\']stealth[-_]browser["\']\s*\]\.\s*([a-zA-Z0-9_]+)\s*\(')
 CLI_RUNNER_RE = r"(?:python\d*|uv\s+run\s+(?:--with\s+\S+\s+)*(?:python\d*|--script)?)"
 NESTED_SHELL_RE = re.compile(
-	r"(?:^|[;&|(]\s*|\n\s*)(?:" + CLI_RUNNER_RE + r"\s+)?(?:\S*/)?stealth[-_]browser(?:_cli\.py)?(?![\w-])(?P<rest>[^\n;&|]*)",
+	r"(?:^|[;&|(]\s*|\n\s*)(?:" + CLI_RUNNER_RE + r"\s+)?(?:\S*/)?stealth[-_]browser(?:[-_](?:job|batch)|_cli\.py|_batch\.py)?(?![\w-])(?P<rest>[^\n;&|]*)",
 	re.MULTILINE,
 )
 CLI_STOP_FLAGS_RE = re.compile(r"--(kill-all|daemon-stop)\b", re.IGNORECASE)
+JOB_CLI_CALLS_PATH_RE = re.compile(r"""--calls[= ](?:"([^"]+)"|'([^']+)'|([^\s;&|'"]+))""")
+JOB_CLI_CD_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))""")
 JSONRPC_TOOLS_CALL_RE = re.compile(r'"method"\s*:\s*"tools/call"')
 JSONRPC_TOOL_NAME_RE = re.compile(r'"name"\s*:\s*"([a-zA-Z0-9_]+)"')
 SNAPSHOT_ROW_RE = re.compile(r"\|\s*e?\d+\s*\|")
@@ -682,7 +684,63 @@ def extract_opencode_item_time(item: dict[str, Any]) -> tuple[Optional[datetime.
 	return start, end
 
 
-def extract_nested_shell_calls(code: str) -> list[tuple[str, dict[str, Any], bool]]:
+def parse_job_cli_lines(output: str) -> list[dict[str, Any]]:
+	lines: list[dict[str, Any]] = []
+	for raw in output.splitlines():
+		s = raw.strip()
+		if not s.startswith("{") or not s.endswith("}"):
+			continue
+		try:
+			obj = json.loads(s)
+		except ValueError:
+			continue
+		if isinstance(obj, dict) and isinstance(obj.get("name"), str) and isinstance(obj.get("ok"), bool):
+			lines.append(obj)
+	return lines
+
+
+def _expand_shell_path(value: str) -> str:
+	return os.path.expanduser(re.sub(r"\$(\w+)", lambda m: os.environ.get(m.group(1), ""), value))
+
+
+def _resolve_job_calls_path(code: str) -> Optional[str]:
+	m = JOB_CLI_CALLS_PATH_RE.search(code)
+	if not m:
+		return None
+	path = m.group(1) or m.group(2) or m.group(3)
+	if not os.path.isabs(path):
+		cm = JOB_CLI_CD_RE.search(code)
+		if not cm:
+			return None
+		path = os.path.join(_expand_shell_path(cm.group(1) or cm.group(2) or cm.group(3)), path)
+	return path
+
+
+def extract_job_cli_calls(code: str, output: str) -> list[tuple[str, dict[str, Any], bool]]:
+	if "--calls" not in code:
+		return []
+	lines = parse_job_cli_lines(output)
+	if not lines:
+		return []
+	calls: list[dict[str, Any]] = []
+	calls_path = _resolve_job_calls_path(code)
+	if calls_path:
+		try:
+			with open(calls_path, encoding="utf-8") as f:
+				data = json.load(f)
+		except (OSError, ValueError):
+			data = None
+		if isinstance(data, list):
+			calls = [c for c in data if isinstance(c, dict)]
+	nested: list[tuple[str, dict[str, Any], bool]] = []
+	for i, line in enumerate(lines):
+		entry = calls[i] if i < len(calls) and calls[i].get("name") == line["name"] else {}
+		args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+		nested.append((line["name"], dict(args), not line["ok"]))
+	return nested
+
+
+def extract_nested_shell_calls(code: str, output: str = "") -> list[tuple[str, dict[str, Any], bool]]:
 	rpc_calls: list[tuple[str, dict[str, Any], bool]] = []
 	for m in JSONRPC_TOOLS_CALL_RE.finditer(code):
 		nm = JSONRPC_TOOL_NAME_RE.search(code, m.end(), m.end() + 300)
@@ -700,6 +758,9 @@ def extract_nested_shell_calls(code: str) -> list[tuple[str, dict[str, Any], boo
 	if stop_calls:
 		return stop_calls
 	if NESTED_SHELL_RE.search(code):
+		job_calls = extract_job_cli_calls(code, output)
+		if job_calls:
+			return job_calls
 		return [("stdio", {}, False)]
 	return []
 
@@ -1061,6 +1122,7 @@ def _extract_opencode_item_events(
 		code = str(inp.get("command") or inp.get("code") or "")
 		if not code or "stealth" not in code.lower():
 			return []
+		body, explicit_err = extract_opencode_output(item)
 		meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
 		nested: list[tuple[str, dict[str, Any], bool]] = []
 		out_events: list[dict[str, Any]] = []
@@ -1079,10 +1141,9 @@ def _extract_opencode_item_events(
 		elif raw_name == "execute":
 			nested = [(m.group(1), {}, False) for m in NESTED_EXECUTE_RE.finditer(code)]
 		elif raw_name == "shell":
-			nested = extract_nested_shell_calls(code)
+			nested = extract_nested_shell_calls(code, body)
 		if not nested:
 			return out_events
-		body, explicit_err = extract_opencode_output(item)
 		if raw_name == "shell" and meta.get("exit") not in (None, 0):
 			explicit_err = True
 		duration_s = (end_dt - start_dt).total_seconds() if (start_dt and end_dt) else None
@@ -1654,6 +1715,7 @@ class AuditCollector:
 			return
 		state = item.get("state") if isinstance(item.get("state"), dict) else {}
 		meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+		body, explicit_err = extract_opencode_output(item)
 		nested: list[tuple[str, dict[str, Any], bool]] = []
 		tool_calls = meta.get("toolCalls")
 		if isinstance(tool_calls, list) and tool_calls:
@@ -1670,11 +1732,10 @@ class AuditCollector:
 		elif kind == "execute":
 			nested = [(m.group(1), {}, False) for m in NESTED_EXECUTE_RE.finditer(code)]
 		elif kind == "shell":
-			nested = extract_nested_shell_calls(code)
+			nested = extract_nested_shell_calls(code, body)
 		if not nested:
 			return
 
-		body, explicit_err = extract_opencode_output(item)
 		if kind == "shell" and meta.get("exit") not in (None, 0):
 			explicit_err = True
 		duration_s: Optional[float] = None

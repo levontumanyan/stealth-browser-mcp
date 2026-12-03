@@ -182,6 +182,102 @@ class TestShellCliStopFlags:
 		assert "cli:daemon_stop" in sba.KNOWN_TOOLS
 
 
+def make_shell_item(command: str, out_text: str, exit_code: int = 0) -> dict:
+	return {
+		"id": "c1",
+		"name": "shell",
+		"state": {
+			"status": "completed",
+			"input": {"command": command},
+			"content": [{"type": "text", "text": out_text}],
+			"metadata": {"exit": exit_code},
+		},
+	}
+
+
+class TestJobCliAttribution:
+
+	@staticmethod
+	def _job_output(*lines: dict) -> str:
+		return "\n".join(json.dumps(l) for l in lines)
+
+	def test_job_lines_attributed_to_inner_tools(self):
+		code = "stealth-browser job --calls calls.json --out-dir out"
+		out = self._job_output(
+			{"name": "navigate", "ok": True, "file": "out/00.json", "len": 10, "preview": "ok"},
+			{"name": "evaluate_js", "ok": True, "file": "out/01.json", "len": 592, "preview": "[]"},
+			{"name": "extract", "ok": False, "file": "out/02.error.txt", "len": 40, "preview": "Error: boom"},
+		)
+		nested = sba.extract_nested_shell_calls(code, out)
+		assert [(t, e) for t, _, e in nested] == [("navigate", False), ("evaluate_js", False), ("extract", True)]
+
+	def test_job_without_parseable_lines_stays_stdio(self):
+		code = "stealth-browser job --calls missing.json --out-dir out"
+		assert sba.extract_nested_shell_calls(code, "Error: Invalid JSON in calls file") == [("stdio", {}, False)]
+
+	def test_console_script_and_module_forms_recognized(self):
+		out = self._job_output({"name": "status", "ok": True, "file": "f", "len": 1, "preview": "x"})
+		for code in (
+			"stealth-browser-job --calls c.json --out-dir o",
+			"stealth-browser-batch --calls c.json --out-dir o",
+			"uv run python bin/stealth_browser_batch.py --calls c.json --out-dir o",
+			"uv run --script bin/stealth_browser_batch.py --calls c.json --out-dir o",
+		):
+			assert sba.extract_nested_shell_calls(code, out)[0][0] == "status"
+
+	def test_non_job_shell_with_json_output_not_hijacked(self):
+		out = self._job_output({"name": "status", "ok": True, "file": "f", "len": 1, "preview": "x"})
+		assert sba.extract_nested_shell_calls("uv run --script bin/stealth-browser status", out) == [("stdio", {}, False)]
+
+	def test_job_args_enriched_from_absolute_calls_file(self, tmp_path):
+		calls = tmp_path / "calls.json"
+		calls.write_text(json.dumps([
+			{"name": "evaluate_js", "args": {"expression": "[...document.querySelectorAll('a')].map(a => a.href)"}},
+		]), encoding="utf-8")
+		code = f"stealth-browser job --calls {calls} --out-dir {tmp_path}"
+		out = self._job_output({"name": "evaluate_js", "ok": True, "file": "x", "len": 5, "preview": "[]"})
+		nested = sba.extract_nested_shell_calls(code, out)
+		assert nested[0][1]["expression"].startswith("[...document")
+
+	def test_job_relative_calls_path_resolved_via_cd(self, tmp_path, monkeypatch):
+		monkeypatch.setenv("TMPDIR", str(tmp_path))
+		(tmp_path / "sb").mkdir()
+		(tmp_path / "sb" / "calls.json").write_text(json.dumps([
+			{"name": "snapshot", "args": {"filter": "job"}},
+		]), encoding="utf-8")
+		code = 'cd "$TMPDIR/sb" && stealth-browser job --calls calls.json --out-dir out'
+		out = self._job_output({"name": "snapshot", "ok": True, "file": "s", "len": 5, "preview": "Snapshot"})
+		nested = sba.extract_nested_shell_calls(code, out)
+		assert nested[0][1] == {"filter": "job"}
+
+	def test_job_unreadable_calls_file_falls_back_to_empty_args(self, tmp_path):
+		code = f"stealth-browser job --calls {tmp_path}/nope.json --out-dir o"
+		out = self._job_output({"name": "evaluate_js", "ok": True, "file": "x", "len": 5, "preview": "[]"})
+		nested = sba.extract_nested_shell_calls(code, out)
+		assert nested == [("evaluate_js", {}, False)]
+
+	def test_record_nested_shell_job_records_inner_calls_and_errors(self, tmp_path):
+		calls = tmp_path / "calls.json"
+		calls.write_text(json.dumps([
+			{"name": "evaluate_js", "args": {"expression": "[...document.querySelectorAll('a[href]')].map(a=>a.href)"}},
+			{"name": "extract", "args": {}},
+		]), encoding="utf-8")
+		code = f"stealth-browser job --calls {calls} --out-dir {tmp_path}"
+		out = self._job_output(
+			{"name": "evaluate_js", "ok": True, "file": "a.json", "len": 100, "preview": "[]"},
+			{"name": "extract", "ok": False, "file": "b.error.txt", "len": 30, "preview": "Error: no rows"},
+		)
+		item = make_shell_item(code, out, exit_code=1)
+		c = sba.AuditCollector(since=None, includes=[], excludes=[], slow_threshold=20.0, max_samples=2)
+		sess = sba._new_sess_state()
+		c._record_nested_calls("s1", "t", "shell", code, item, None, None, sess)
+		assert sess["calls"] == 2
+		assert sess["errors"] == 1
+		assert sess["tools"]["evaluate_js"] == 1
+		assert sess["tools"]["extract"] == 1
+		assert c.js_intents["extract_links"] == 1
+
+
 class TestAgyOverflow:
 
 	def test_expand_overflow_truncated_variant_with_trailing_prose(self, tmp_path, monkeypatch):
