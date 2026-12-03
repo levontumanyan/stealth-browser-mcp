@@ -8,7 +8,7 @@
 # ///
 """MCP server providing browser automation tools over CDP / stealth Chromium using patchright."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 _MCP_REQUIRED = "2.3.0"
 
 import os
