@@ -149,6 +149,7 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='')\n"
 	"- extract(container_selector, fields={k:'text:.sel'|'@attr .sel'|'html:.sel'}, limit=20, include_shadow=True, include_iframes=True, tab=-1, max_length=8000)\n"
 	"  For form/input values: extract('#form', fields={'price': '@value #priceInput', 'agree': '@checked #agree'}) — do NOT use evaluate_js.\n"
+	"  For link/href harvesting (titles with URLs): extract('.jobCard', fields={'title': 'text a', 'link': '@href a'}) — do NOT use evaluate_js.\n"
 	"- click(selector='', ref='', text='', force=False, tab=-1, timeout_ms=5000, snap_diff=True)\n"
 	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='', snap_diff=True)\n"
 	"- press_key(key, tab=-1) | scroll(direction='down', amount=600, tab=-1) | screenshot(save_path='', tab=-1, full_page=False, selector='', ref='', annotate=False)\n"
