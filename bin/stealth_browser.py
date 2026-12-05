@@ -138,25 +138,25 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"On repeat snapshots of the same page after clicks/filters/typing, the server returns only [+]/[~]/[-] deltas automatically (per client session + tab); pass snapshot(diff=False) for a full snapshot, and expect a full snapshot with a short 'diff fallback:' note after navigation, reload, scope change, or a large rewrite.\n"
 	"The delta cache is per client session: take the baseline snapshot and all diff/snap_diff calls in the same session; a fresh session legitimately falls back with 'diff fallback: no prior snapshot'.\n"
 	"Always call wait_for_human() (not set_headless churn) whenever a flow hits login/2FA/CAPTCHA/MFA.\n"
-	"- status() | new_tab(url='about:blank', block_media=None) | switch_tab(tab=0) | close_tab(tab=-1)\n"
+	"- status() | new_tab(url='about:blank', block_media=None, snapshot=False) | switch_tab(tab=0) | close_tab(tab=-1)\n"
 	"  For tab URLs/titles: call status() — it lists every open tab's title and URL as [index | id | name] in one call; do NOT evaluate_js location.href/document.title.\n"
 	"  Tab ids derive from the browser tab itself, so they are unique across concurrent agents; pass tab=<id> or tab=<name substring> on every call.\n"
-	"- navigate(url, block_media=None, new_tab=False, tab=-1, timeout_ms=30000, wait_until='domcontentloaded')\n"
+	"- navigate(url, block_media=None, new_tab=False, tab=-1, timeout_ms=30000, wait_until='domcontentloaded', snapshot=False)\n"
 	"- wait_for(selector='', text='', url_contains='', state='visible', timeout_ms=15000, tab=-1)\n"
 	"- wait_for_human(reason='...', url_contains='', url_not_contains='', selector='', timeout_s=180, poll_interval_s=1.5, notify=True, tab=-1)\n"
 	"- snapshot(selector='body', max_elements=80, tab=-1, include_shadow=True, include_iframes=True, include_hrefs=False, filter='', viewport_only=False, max_length=8000, diff=True) — pass include_hrefs=True for link URLs; repeats return a delta with a self-describing header, diff=False for a full snapshot\n"
 	"  Refs are stable per document (surviving nodes keep their eN) but sparse/non-positional: e3 may appear after e7. Re-snapshot after navigation or reload.\n"
-	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='')\n"
-	"- extract(container_selector, fields={k:'text:.sel'|'@attr .sel'|'html:.sel'}, limit=20, include_shadow=True, include_iframes=True, tab=-1, max_length=8000)\n"
-	"  For form/input values: extract('#form', fields={'price': '@value #priceInput', 'agree': '@checked #agree'}) — do NOT use evaluate_js.\n"
+	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='', save_path='')\n"
+	"- extract(container_selector, fields={k:'text:.sel'|'@attr .sel'|'@options .sel'|'html:.sel'}, limit=20, include_shadow=True, include_iframes=True, tab=-1, max_length=8000) — returns compact columnar {cols,rows}\n"
+	"  For form/input values/options: extract('#form', fields={'price': '@value #priceInput', 'agree': '@checked #agree', 'opts': '@options #country'}) — do NOT use evaluate_js.\n"
 	"  For link/href harvesting (titles with URLs): extract('.jobCard', fields={'title': 'text a', 'link': '@href a'}) — do NOT use evaluate_js.\n"
 	"- click(selector='', ref='', text='', force=False, tab=-1, timeout_ms=5000, snap_diff=True)\n"
 	"- type(selector='', text='', clear_first=True, press_enter=False, tab=-1, timeout_ms=5000, ref='', snap_diff=True)\n"
-	"- press_key(key, tab=-1) | scroll(direction='down', amount=600, tab=-1) | screenshot(save_path='', tab=-1, full_page=False, selector='', ref='', annotate=False)\n"
-	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'select_option'|'set_checked'|'press'|'wait_for'|'sleep'|'evaluate', selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms}], tab=-1, snap_diff=True)\n"
+	"- press_key(key, tab=-1) | scroll(direction='down'|'up'|'top'|'bottom', amount=600, selector='', ref='', tab=-1) | screenshot(save_path='', tab=-1, full_page=False, selector='', ref='', annotate=False)\n"
+	"- batch(actions=[{action:'click'|'fill'|'type'|'select'|'select_option'|'set_checked'|'press'|'wait_for'|'sleep'|'scroll'|'navigate'|'get_content'|'extract'|'evaluate', ...}], tab=-1, snap_diff=True)\n"
 	"  Form writes: {action:'set_checked', state:true|false} checks/unchecks checkboxes and radios; {action:'select_option'|'select', value} selects in native <select> AND custom aria comboboxes/listboxes (opens, filters by text, clicks the option). Never evaluate_js to write form state.\n"
 	"  After a state-changing action on a page you already snapshotted, the action response appends the delta ([+]/[~]/[-] or 'no changes') by default — one combined delta after batch's last step. snap_diff=False disables. Skipped with a short note naming the reason (no cached snapshot in this session, unstable page / large rewrite, url or scope changed).\n"
-	"- evaluate_js(expression='', tab=-1, timeout_ms=15000, script='', max_length=8000, main_world=False)\n"
+	"- evaluate_js(expression='', tab=-1, timeout_ms=15000, script='', max_length=8000, main_world=False, save_path='')\n"
 	"- fetch(url, method='GET', headers=None, body=None, response_type='auto', tab=-1, timeout_ms=15000, save_path='', max_length=8000)\n"
 	"- state(framework='auto', selector='', tab=-1, max_length=8000) | set_media(enable_media=True, tab=-1) | set_animations(enabled=False, persist=True)\n"
 	"- downloads(limit=20, include_dir=False) | network_requests(url_filter='', resource_type='', content_type='', status_min=0, limit=30, clear=False, tab=-1, max_length=8000) | console_logs(level='', limit=50, clear=False, tab=-1, max_length=8000)\n"
@@ -2153,9 +2153,10 @@ async def navigate(
 	tab: Union[int, str] = -1,
 	timeout_ms: int = 30000,
 	wait_until: str = "domcontentloaded",
+	snapshot: bool = False,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Navigate a tab to url. block_media=True blocks images/fonts/video (None preserves state); wait_until: 'domcontentloaded'|'commit'|'load'|'networkidle'. Clamped to 60s tool cap."""
+	"""Navigate a tab to url. block_media=True blocks images/fonts/video (None preserves state); wait_until: 'domcontentloaded'|'commit'|'load'|'networkidle'; snapshot=True appends an initial snapshot. Clamped to 60s tool cap."""
 	t0 = time.perf_counter()
 	try:
 		client_key = _session_key(ctx)
@@ -2220,7 +2221,11 @@ async def navigate(
 		elapsed = int((time.perf_counter() - t0) * 1000)
 		is_media_blocked = getattr(page, "_media_blocked", False)
 		media_tag = " (media blocked)" if is_media_blocked else ""
-		return f"Navigated tab [{target_idx}] to '{url}' [HTTP {status}]{media_tag} ({elapsed}ms, wait_until={wait_mode}) - Title: '{title}'"
+		header = f"Navigated tab [{target_idx}] to '{url}' [HTTP {status}]{media_tag} ({elapsed}ms, wait_until={wait_mode}) - Title: '{title}'"
+		if snapshot:
+			snap_out = await globals()["snapshot"](tab=-1 if new_tab else tab, ctx=ctx)
+			return f"{header}\n{snap_out}"
+		return header
 	except (asyncio.TimeoutError, TimeoutError):
 		return f"Navigation error: Timed out after {timeout_ms}ms navigating to '{url}'"
 	except Exception as exc:
@@ -2234,11 +2239,12 @@ async def navigate(
 async def new_tab(
 	url: str = "about:blank",
 	block_media: Optional[bool] = None,
+	snapshot: bool = False,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Open a new browser tab and navigate to url (default 'about:blank'). Set block_media=True for high-speed text-only browsing."""
+	"""Open a new browser tab and navigate to url (default 'about:blank'). Set block_media=True for high-speed text-only browsing, snapshot=True to append an initial snapshot."""
 	client_key = _session_key(ctx)
-	result = await navigate(url=url, block_media=block_media, new_tab=True, ctx=ctx)
+	result = await navigate(url=url, block_media=block_media, new_tab=True, snapshot=False, ctx=ctx)
 	if result.startswith("Navigation error:"):
 		return result
 	page = session.get_active_page_for(client_key)
@@ -2253,9 +2259,11 @@ async def new_tab(
 					page = pages[idx]
 			except Exception:
 				page = None
+	tab_ref: Union[int, str] = -1
 	if page is not None and not page.is_closed():
 		await _cdp_target_id(page)
 		tab_id = session.get_tab_id(page)
+		tab_ref = tab_id
 		title_match = re.search(r" - Title: '(.*)'$", result, re.DOTALL)
 		if title_match is not None:
 			title = "" if title_match.group(1) == "(Unavailable)" else title_match.group(1)
@@ -2265,7 +2273,10 @@ async def new_tab(
 			except Exception:
 				title = ""
 		if f"tab_id={tab_id}" not in result:
-			return f'{result} (tab_id={tab_id}) [name="{_tab_name_from_title(title)}"]'
+			result = f'{result} (tab_id={tab_id}) [name="{_tab_name_from_title(title)}"]'
+	if snapshot:
+		snap_out = await globals()["snapshot"](tab=tab_ref, ctx=ctx)
+		return f"{result}\n{snap_out}"
 	return result
 
 
@@ -2502,6 +2513,24 @@ async def set_animations(
 _BATCH_EVAL_MAX_CHARS = 2000
 _BATCH_TOTAL_MAX_CHARS = 8000
 _DEFAULT_OUTPUT_MAX_CHARS = 8000
+_HARD_INLINE_MAX_CHARS = 24000
+
+
+def _clamp_inline_max_length(max_length: int) -> int:
+	if max_length <= 0:
+		return _HARD_INLINE_MAX_CHARS
+	return min(int(max_length), _HARD_INLINE_MAX_CHARS)
+
+
+def _save_text_to_path(save_path: str, text: str, label: str) -> str:
+	dest = os.path.abspath(os.path.expanduser(save_path.strip()))
+	parent = os.path.dirname(dest)
+	if parent:
+		os.makedirs(parent, exist_ok=True)
+	data = text.encode("utf-8")
+	with open(dest, "wb") as f:
+		f.write(data)
+	return f"Saved {label} to {dest} ({len(text)} chars, {len(data)} bytes)"
 
 
 def _compact_json(obj: Any) -> str:
@@ -2509,8 +2538,9 @@ def _compact_json(obj: Any) -> str:
 
 
 def _truncate_text(text: str, max_length: int) -> str:
-	if max_length > 0 and len(text) > max_length:
-		return text[:max_length] + f"\n... [Truncated: {len(text)} total characters]"
+	limit = _clamp_inline_max_length(max_length)
+	if len(text) > limit:
+		return text[:limit] + f"\n... [Truncated: {len(text)} total characters]"
 	return text
 
 
@@ -2874,7 +2904,17 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		}
 	}
 
-	walk(startNode, { rootNode: document, inShadow: false, inIframe: false });
+	const rootCtx = { rootNode: document, inShadow: false, inIframe: false };
+	if ((!targetSelector || targetSelector === 'body') && startNode === document.body) {
+		for (const prioSel of ['dialog[open], [role="dialog"][aria-modal="true"]', 'main, [role="main"]']) {
+			try {
+				for (const p of document.querySelectorAll(prioSel)) {
+					if (isVisible(p)) walk(p, rootCtx);
+				}
+			} catch (_) {}
+		}
+	}
+	walk(startNode, rootCtx);
 
 	const isUnique = (root, sel, target) => {
 		if (!sel || !root || !root.querySelectorAll) return false;
@@ -2936,7 +2976,27 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		assignedRefs.add(ref);
 		const tag = (el.tagName || '').toLowerCase();
 		const selector = buildSelector(el, tag, ref, ctx);
-		const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+		let text = '';
+		if (tag === 'select') {
+			const opts = Array.from(el.options || []);
+			const selOpt = el.selectedOptions && el.selectedOptions[0];
+			const selLabel = ((selOpt ? selOpt.textContent : '') || el.value || '').trim().replace(/\s+/g, ' ');
+			if (opts.length > 0 && opts.length <= 5) {
+				const inline = opts.map((o) => (o.textContent || o.value || '').trim().replace(/\s+/g, ' ')).filter(Boolean).join('|');
+				if (inline.length <= 45) {
+					text = selLabel ? `${selLabel} [${inline}]` : `[${inline}]`;
+				} else {
+					text = `${selLabel || '(none)'} (${opts.length} opts)`;
+				}
+			} else if (opts.length > 5) {
+				text = `${selLabel || '(none)'} (${opts.length} opts)`;
+			} else {
+				text = selLabel;
+			}
+			text = text.slice(0, 60);
+		} else {
+			text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+		}
 		const ariaRaw = (el.getAttribute('aria-label') || '').trim();
 		const placeholderRaw = (el.getAttribute('placeholder') || '').trim();
 		const roleRaw = (el.getAttribute('role') || '').trim();
@@ -2951,7 +3011,7 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		if (el.type && !selector.includes('[type=')) {
 			attrParts.push(`type=${el.type}`);
 		}
-		if (roleRaw) {
+		if (roleRaw && !((tag === 'button' && roleRaw === 'button') || (tag === 'a' && roleRaw === 'link'))) {
 			attrParts.push(`role=${roleRaw}`);
 		}
 		if (ariaRaw && !selector.includes('[aria-label=') && ariaRaw.toLowerCase() !== text.toLowerCase()) {
@@ -3061,9 +3121,11 @@ _EXTRACT_JS = r"""({ containerSelector, fields, limit, includeShadow, includeIfr
 			if (containers.length >= limit) break;
 		}
 	}
-	const rows = containers.map((c, i) => {
-		const row = { _index: i };
-		for (const [name, spec] of Object.entries(fields)) {
+	const cols = Object.keys(fields);
+	const rows = containers.map((c) => {
+		const row = [];
+		for (const name of cols) {
+			const spec = fields[name];
 			let val = null;
 			try {
 				let el = c;
@@ -3074,6 +3136,17 @@ _EXTRACT_JS = r"""({ containerSelector, fields, limit, includeShadow, includeIfr
 							val = cap(el.value !== undefined && el.value !== null ? el.value : el.getAttribute('value'), TEXT_MAX);
 						} else if (spec.attr === 'checked' && 'checked' in el) {
 							val = Boolean(el.checked);
+						} else if (spec.attr === 'options' && el.options) {
+							const MAX_OPTS = 100;
+							const opts = [];
+							const rawOpts = Array.from(el.options);
+							for (let oi = 0; oi < rawOpts.length && oi < MAX_OPTS; oi++) {
+								const o = rawOpts[oi];
+								const entry = { value: cap(o.value, 120), text: cap((o.textContent || '').trim().replace(/\s+/g, ' '), 120) };
+								if (o.selected) entry.selected = true;
+								opts.push(entry);
+							}
+							val = opts;
 						} else {
 							val = cap(el.getAttribute(spec.attr), TEXT_MAX);
 						}
@@ -3088,11 +3161,11 @@ _EXTRACT_JS = r"""({ containerSelector, fields, limit, includeShadow, includeIfr
 			} catch (_) {
 				val = null;
 			}
-			row[name] = val;
+			row.push(val);
 		}
 		return row;
 	});
-	return { url: location.href, title: document.title, total_matched: total, returned: rows.length, rows };
+	return { total_matched: total, cols, rows };
 }"""
 
 _JS_FIND_REF_HELPER = r"""const findByRef = (root, refId, visited) => {
@@ -4083,7 +4156,7 @@ async def batch(
 	snap_diff: bool = True,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, select_option, set_checked, press, wait_for, sleep, evaluate (fields: selector, ref, text, value, key, state, ms, force, expression, main_world, timeout_ms). By default (snap_diff=True) appends one combined snapshot delta after the last step when a cached baseline exists; pass snap_diff=False to disable."""
+	"""Run sequential actions in one turn. Valid actions: click, fill, type, select, select_option, set_checked, press, wait_for, sleep, scroll, navigate, get_content, extract, evaluate. By default (snap_diff=True) appends one combined snapshot delta after the last step when a cached baseline exists; pass snap_diff=False to disable."""
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
@@ -4193,18 +4266,100 @@ async def batch(
 				results.append(f"[{idx}] press '{key}': OK")
 
 			elif act == "wait_for":
-				if not (sel or ref):
-					results.append(f"[{idx}] wait_for: SKIPPED (missing 'selector' or 'ref')")
+				wait_text = str(item.get("text") or "")
+				url_contains = str(item.get("url_contains") or "")
+				if not (sel or ref or wait_text or url_contains):
+					results.append(f"[{idx}] wait_for: SKIPPED (missing 'selector', 'ref', 'text', or 'url_contains')")
 					continue
 				state = item.get("state", "visible")
-				loc, label, _, _ = await _resolve_locator(page, selector=sel, ref=ref)
-				await loc.wait_for(state=state, timeout=timeout)
-				results.append(f"[{idx}] wait_for {label} ({state}): OK")
+				if wait_text or url_contains:
+					wait_sel = sel
+					if ref and not wait_sel:
+						wait_sel = f'[data-sb-ref="{ref}"]'
+					wait_res = await wait_for(
+						selector=wait_sel,
+						text=wait_text,
+						url_contains=url_contains,
+						state=state,
+						timeout_ms=timeout,
+						tab=tab,
+						ctx=ctx,
+					)
+					if wait_res.startswith("Error in wait_for:") or wait_res.startswith("Timed out"):
+						raise RuntimeError(wait_res)
+					results.append(f"[{idx}] wait_for: {wait_res}")
+				else:
+					loc, label, _, _ = await _resolve_locator(page, selector=sel, ref=ref)
+					await loc.wait_for(state=state, timeout=timeout)
+					results.append(f"[{idx}] wait_for {label} ({state}): OK")
 
 			elif act == "sleep":
 				ms = item.get("ms") or item.get("duration_ms", 200)
 				await asyncio.sleep(ms / 1000.0)
 				results.append(f"[{idx}] sleep {ms}ms: OK")
+
+			elif act == "scroll":
+				scroll_dir = str(item.get("direction") or "down")
+				scroll_amt = int(item.get("amount", 600))
+				scroll_res = await scroll(
+					direction=scroll_dir,
+					amount=scroll_amt,
+					selector=sel,
+					ref=ref,
+					tab=tab,
+					ctx=ctx,
+				)
+				if scroll_res.startswith("Error scrolling:"):
+					raise RuntimeError(scroll_res)
+				results.append(f"[{idx}] scroll: {scroll_res}")
+
+			elif act == "navigate":
+				nav_url = str(item.get("url") or "").strip()
+				if not nav_url:
+					results.append(f"[{idx}] navigate: SKIPPED (missing 'url')")
+					continue
+				nav_res = await navigate(
+					url=nav_url,
+					block_media=item.get("block_media"),
+					tab=tab,
+					timeout_ms=int(item.get("timeout_ms", 30000)),
+					wait_until=str(item.get("wait_until") or "domcontentloaded"),
+					ctx=ctx,
+				)
+				if nav_res.startswith("Navigation error:"):
+					raise RuntimeError(nav_res)
+				results.append(f"[{idx}] navigate: {nav_res}")
+
+			elif act == "get_content":
+				gc_sel = sel or "body"
+				gc_res = await get_content(
+					selector=gc_sel,
+					max_length=min(int(item.get("max_length", _BATCH_EVAL_MAX_CHARS)), _BATCH_EVAL_MAX_CHARS),
+					clean=bool(item.get("clean", True)),
+					tab=tab,
+					offset=int(item.get("offset", 0)),
+					filter=str(item.get("filter") or ""),
+					ctx=ctx,
+				)
+				results.append(f"[{idx}] get_content: {_truncate_text(gc_res, _BATCH_EVAL_MAX_CHARS)}")
+
+			elif act == "extract":
+				ex_container = str(item.get("container_selector") or sel).strip()
+				ex_fields = item.get("fields")
+				if not ex_container or not isinstance(ex_fields, dict):
+					results.append(f"[{idx}] extract: SKIPPED (missing 'container_selector' or 'fields')")
+					continue
+				ex_res = await extract(
+					container_selector=ex_container,
+					fields=ex_fields,
+					limit=int(item.get("limit", 20)),
+					include_shadow=bool(item.get("include_shadow", True)),
+					include_iframes=bool(item.get("include_iframes", True)),
+					tab=tab,
+					max_length=min(int(item.get("max_length", _BATCH_EVAL_MAX_CHARS)), _BATCH_EVAL_MAX_CHARS),
+					ctx=ctx,
+				)
+				results.append(f"[{idx}] extract: {_truncate_text(ex_res, _BATCH_EVAL_MAX_CHARS)}")
 
 			elif act == "evaluate":
 				expr = item.get("expression") or item.get("code") or item.get("js", "")
@@ -4241,17 +4396,26 @@ async def batch(
 _GET_CONTENT_CLEAN_JS = r"""({ sel }) => {
 	const el = document.querySelector(sel);
 	if (!el) return null;
-	const JUNK_SEL = 'script, style, svg, noscript, nav, header, footer, [role="banner"], [role="navigation"], [aria-hidden="true"], .cookie-banner, .cookie-consent, #cookie-banner, .advertisement, .ad-banner';
+	const JUNK_SEL = 'script, style, svg, noscript, nav, header, footer, [role="banner"], [role="navigation"], [role="contentinfo"], [aria-hidden="true"], template, datalist, .cookie-banner, .cookie-consent, #cookie-banner, .advertisement, .ad-banner';
 	const BLOCK_DISPLAY = new Set(['block', 'flex', 'grid', 'list-item', 'table', 'table-row', 'table-caption', 'flow-root']);
+	const isVisuallyHidden = (s) => {
+		if (!s) return false;
+		const clip = (s.clip || '').replace(/\s+/g, '');
+		if (clip === 'rect(0,0,0,0)' || clip === 'rect(0px,0px,0px,0px)') return true;
+		const clipPath = (s.clipPath || '').replace(/\s+/g, '');
+		if (clipPath === 'inset(50%)') return true;
+		if (s.overflow === 'hidden' && parseFloat(s.width) <= 1 && parseFloat(s.height) <= 1) return true;
+		return false;
+	};
 	const parts = [];
-	const walk = (node) => {
+	const walk = (node, buf) => {
 		if (!node) return;
 		if (node.nodeType === 3) {
 			const t = (node.nodeValue || '').replace(/[\t\r\n ]+/g, ' ');
 			if (t.trim()) {
-				parts.push(t);
-			} else if (t && parts.length && !parts[parts.length - 1].endsWith('\n') && !parts[parts.length - 1].endsWith(' ')) {
-				parts.push(' ');
+				buf.push(t);
+			} else if (t && buf.length && !buf[buf.length - 1].endsWith('\n') && !buf[buf.length - 1].endsWith(' ')) {
+				buf.push(' ');
 			}
 			return;
 		}
@@ -4262,23 +4426,51 @@ _GET_CONTENT_CLEAN_JS = r"""({ sel }) => {
 			try { if (node.matches && node.matches(JUNK_SEL)) return; } catch (_) {}
 			try {
 				cs = window.getComputedStyle(node);
-				if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return;
+				if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || isVisuallyHidden(cs)) return;
 			} catch (_) {}
 		}
 		const tag = (node.tagName || '').toUpperCase();
 		if (tag === 'BR') {
-			parts.push('\n');
+			buf.push('\n');
+			return;
+		}
+		if (node !== el && tag === 'SELECT') {
+			const opt = node.selectedOptions && node.selectedOptions[0];
+			const label = ((opt ? opt.textContent : '') || node.value || '').trim().replace(/\s+/g, ' ');
+			buf.push(label ? `[select: ${label}]` : '[select]');
+			return;
+		}
+		if (tag === 'TR') {
+			const cells = [];
+			for (const cell of node.children) {
+				const ct = (cell.tagName || '').toUpperCase();
+				if (ct !== 'TD' && ct !== 'TH') continue;
+				const cellBuf = [];
+				walk(cell, cellBuf);
+				const cellText = cellBuf.join('').replace(/\s+/g, ' ').trim();
+				if (cellText) cells.push(cellText);
+			}
+			if (cells.length) {
+				if (buf.length && !buf[buf.length - 1].endsWith('\n')) buf.push('\n');
+				buf.push(cells.join(' | '));
+				buf.push('\n');
+			}
 			return;
 		}
 		if (cs === null) {
 			try { cs = window.getComputedStyle(node); } catch (_) {}
 		}
 		const isBlock = Boolean(cs && BLOCK_DISPLAY.has(cs.display));
-		if (isBlock && parts.length && !parts[parts.length - 1].endsWith('\n')) parts.push('\n');
-		for (const child of node.childNodes) walk(child);
-		if (isBlock && parts.length && !parts[parts.length - 1].endsWith('\n')) parts.push('\n');
+		if (isBlock && buf.length && !buf[buf.length - 1].endsWith('\n')) buf.push('\n');
+		if (tag === 'H1' || tag === 'H2' || tag === 'H3') {
+			buf.push('# ');
+		} else if (tag === 'LI') {
+			buf.push('- ');
+		}
+		for (const child of node.childNodes) walk(child, buf);
+		if (isBlock && buf.length && !buf[buf.length - 1].endsWith('\n')) buf.push('\n');
 	};
-	walk(el);
+	walk(el, parts);
 	return parts.join('')
 		.split('\n')
 		.map((l) => l.replace(/[ \t]+/g, ' ').trim())
@@ -4321,9 +4513,10 @@ async def get_content(
 	tab: Union[int, str] = -1,
 	offset: int = 0,
 	filter: str = "",
+	save_path: str = "",
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Extract visible text from a tab. Supports offset (negative for tail, e.g. -3000), filter (regex/substring with context), clean=True (strips nav/hidden/whitespace), or interactive_only=True (calls snapshot)."""
+	"""Extract visible text from a tab. Supports offset (negative for tail, e.g. -3000), filter (regex/substring with context), clean=True (strips nav/hidden/whitespace), save_path (write full output to disk), or interactive_only=True (calls snapshot)."""
 	try:
 		if interactive_only:
 			return await snapshot(selector=selector, tab=tab, filter=filter, ctx=ctx)
@@ -4369,11 +4562,15 @@ async def get_content(
 				return f"No lines matched filter '{filter_clean}' in '{selector}' on {page.url} ({len(text)} total chars)"
 			text = filtered
 
+		if save_path and save_path.strip():
+			return _save_text_to_path(save_path, text, f"content from '{selector}'")
+
 		total_len = len(text)
 		if offset > 0 and offset >= total_len:
 			return f"Offset {offset} is past end of content ({total_len} total chars)."
 		start = max(0, total_len + offset) if offset < 0 else offset
-		end = min(total_len, start + max_length) if max_length > 0 else total_len
+		eff_max = _clamp_inline_max_length(max_length)
+		end = min(total_len, start + eff_max)
 		if start > 0 or end < total_len:
 			chunk = text[start:end]
 			tail_note = f"\n... (truncated; pass offset={end} for next chunk)" if end < total_len else ""
@@ -4477,8 +4674,11 @@ async def extract(
 				f"No elements matched '{container_selector}' on {page.url} "
 				f"({elapsed_ms}ms, total_matched={result.get('total_matched', 0)})."
 			)
-		formatted = _truncate_text(_compact_json(result), max_length)
-		return f"Extracted {result['returned']} row(s) from '{container_selector}' ({elapsed_ms}ms):\n{formatted}"
+		total_matched = result.get("total_matched", len(result["rows"]))
+		returned = len(result["rows"])
+		payload = {"cols": result.get("cols") or list(normalized.keys()), "rows": result["rows"]}
+		formatted = _truncate_text(_compact_json(payload), max_length)
+		return f"Extracted {returned}/{total_matched} row(s) from '{container_selector}' ({elapsed_ms}ms):\n{formatted}"
 	except asyncio.TimeoutError:
 		return "Error extracting rows: Timed out after 15000ms"
 	except Exception as exc:
@@ -4592,20 +4792,66 @@ async def press_key(key: str, tab: Union[int, str] = -1, ctx: Optional[Context] 
 		return f"Error pressing key '{key}': {_format_playwright_error(exc)}"
 
 
+async def _scroll_telemetry(page: Page) -> str:
+	try:
+		info = await asyncio.wait_for(
+			page.evaluate(
+				"() => ({ y: Math.round(window.scrollY || 0), maxY: Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - (window.innerHeight || 0))) })"
+			),
+			timeout=2.0,
+		)
+		if isinstance(info, dict) and "y" in info and "maxY" in info:
+			y = int(info["y"])
+			max_y = int(info["maxY"])
+			pct = int(round((y / max_y) * 100)) if max_y > 0 else 100
+			return f" (y={y}/{max_y}, {pct}%)"
+	except Exception:
+		pass
+	return ""
+
+
 @mcp.tool()
 @_with_tool_deadline
 async def scroll(
 	direction: str = "down",
 	amount: int = 600,
+	selector: str = "",
+	ref: str = "",
 	tab: Union[int, str] = -1,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Scroll up or down by amount pixels."""
+	"""Scroll up/down by amount pixels, to 'top'/'bottom', or scroll a selector/ref into view. Returns scroll position telemetry."""
 	try:
 		page = await _resolve_page(tab, ctx)
-		delta = amount if direction.lower() == "down" else -amount
+		sel_clean = (selector or "").strip()
+		ref_clean = _normalize_ref(ref)
+		if sel_clean or ref_clean:
+			loc, label, ref_id, _ = await _resolve_locator(page, selector=sel_clean, ref=ref_clean)
+			try:
+				await loc.scroll_into_view_if_needed(timeout=4000)
+			except Exception:
+				if ref_id:
+					await page.evaluate(
+						"({ refId }) => {\n" + _JS_FIND_REF_HELPER + "\nconst t = findByRef(document, refId, new Set()); if (t && t.scrollIntoView) t.scrollIntoView({ block: 'center' }); return Boolean(t); }",
+						{"refId": ref_id},
+					)
+				else:
+					raise
+			telem = await _scroll_telemetry(page)
+			return f"Scrolled {label} into view{telem}"
+		dir_l = direction.lower()
+		if dir_l == "top":
+			await page.evaluate("() => window.scrollTo(0, 0)")
+			telem = await _scroll_telemetry(page)
+			return f"Scrolled to top{telem}"
+		if dir_l == "bottom":
+			await page.evaluate("() => window.scrollTo(0, document.documentElement.scrollHeight)")
+			telem = await _scroll_telemetry(page)
+			return f"Scrolled to bottom{telem}"
+		delta = amount if dir_l == "down" else -amount
 		await page.mouse.wheel(0, delta)
-		return f"Scrolled {direction} by {amount}px"
+		telem = await _scroll_telemetry(page)
+		return f"Scrolled {direction} by {amount}px{telem}"
 	except Exception as exc:
 		return f"Error scrolling: {_format_playwright_error(exc)}"
 
@@ -5724,9 +5970,10 @@ async def evaluate_js(
 	script: str = "",
 	max_length: int = _DEFAULT_OUTPUT_MAX_CHARS,
 	main_world: bool = False,
+	save_path: str = "",
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Evaluate JS in isolated world by default (alias: script=). Set main_world=True for page globals."""
+	"""Evaluate JS in isolated world by default (alias: script=). Set main_world=True for page globals. Pass save_path to write full output to disk."""
 	code = expression if expression and expression.strip() else script
 	if not code or not code.strip():
 		return "JavaScript execution error: 'expression' (or alias 'script') must be non-empty."
@@ -5740,6 +5987,8 @@ async def evaluate_js(
 			formatted = _compact_json(result)
 		else:
 			formatted = str(result)
+		if save_path and save_path.strip():
+			return _save_text_to_path(save_path, formatted, "evaluate_js result")
 		formatted = _truncate_text(formatted, max_length)
 		return f"Result: {formatted}"
 	except asyncio.TimeoutError:
