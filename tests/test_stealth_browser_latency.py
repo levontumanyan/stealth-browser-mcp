@@ -431,3 +431,135 @@ def test_telemetry_tracker_defers_header_extraction_until_get_network():
 	assert items[0]["content_type"] == "application/pdf"
 	assert items[0]["size_bytes"] == 4096
 	assert "_raw_headers" not in items[0]
+
+
+def test_cdp_target_id_detaches_cdp_session_on_success_and_error():
+	async def _run():
+		cdp_ok = FakeCDPSession()
+		cdp_ok.send = AsyncMock(return_value={"targetInfo": {"targetId": "TGT-123"}})
+		page_ok = FakeCDPPage(cdp_ok)
+		tid = await sb._cdp_target_id(page_ok)
+		assert tid == "TGT-123"
+		assert cdp_ok.detached is True
+
+		cdp_err = FakeCDPSession()
+		cdp_err.send = AsyncMock(side_effect=RuntimeError("boom"))
+		page_err = FakeCDPPage(cdp_err)
+		tid_err = await sb._cdp_target_id(page_err)
+		assert tid_err is None
+		assert cdp_err.detached is True
+
+	asyncio.run(_run())
+
+
+def test_sync_tab_ids_parallelizes_cdp_target_id(monkeypatch):
+	async def _run():
+		active = 0
+		max_active = 0
+
+		async def slow_tid(page):
+			nonlocal active, max_active
+			active += 1
+			max_active = max(max_active, active)
+			await asyncio.sleep(0.03)
+			active -= 1
+			val = f"T-{id(page)}"
+			setattr(page, "_stealth_target_id", val)
+			return val
+
+		monkeypatch.setattr(sb, "_cdp_target_id", slow_tid)
+		pages = [SlowTitlePage(f"https://{i}.example", f"P{i}") for i in range(4)]
+		mgr = sb.BrowserSessionManager("http://127.0.0.1:9222")
+		await mgr.sync_tab_ids(pages)
+		assert max_active >= 2
+		assert len(mgr._page_to_id) == 4
+
+	asyncio.run(_run())
+
+
+def test_resolve_page_fast_paths_active_and_cached_tab_id():
+	async def _run():
+		page = SlowTitlePage("https://a.example", "Alpha")
+		mgr = sb.BrowserSessionManager("http://127.0.0.1:9222")
+		mgr.set_active_page(page, client_key="default")
+		tab_id = mgr.get_tab_id(page)
+		mgr.sync_tab_ids = AsyncMock()
+
+		assert await mgr.resolve_page(-1, client_key="default") is page
+		assert await mgr.resolve_page(tab_id, client_key="default") is page
+		mgr.sync_tab_ids.assert_not_awaited()
+
+	asyncio.run(_run())
+
+
+def test_status_uses_browser_cdp_get_targets_and_truncates(monkeypatch):
+	async def _run():
+		long_title = "T" * 100
+		long_url = "https://example.test/" + ("a" * 150)
+		page = SlowTitlePage(long_url, "ShouldNotBeCalled", fail=True)
+		setattr(page, "_stealth_target_id", "TGT-99")
+		browser_cdp = FakeCDPSession()
+		browser_cdp.send = AsyncMock(return_value={
+			"targetInfos": [{"targetId": "TGT-99", "title": long_title}],
+		})
+		browser = MagicMock()
+		browser.new_browser_cdp_session = AsyncMock(return_value=browser_cdp)
+
+		mgr = sb.BrowserSessionManager("http://127.0.0.1:9222")
+		mgr._browser = browser
+		mgr.get_pages = AsyncMock(return_value=[page])
+		monkeypatch.setattr(sb, "session", mgr)
+
+		out = await sb.status()
+		assert browser_cdp.detached is True
+		assert "Unresponsive" not in out
+		assert ("T" * 77 + "...") in out
+		assert ("T" * 81) not in out
+		assert long_url not in out
+
+	asyncio.run(_run())
+
+
+def test_new_tab_about_blank_skips_goto_and_double_title(monkeypatch):
+	async def _run():
+		blank_page = MagicMock()
+		blank_page.url = "about:blank"
+		blank_page.is_closed = MagicMock(return_value=False)
+		blank_page.on = MagicMock()
+		blank_page.goto = AsyncMock()
+		blank_page.title = AsyncMock(return_value="ShouldNotCall")
+		blank_page.emulate_media = AsyncMock()
+
+		mgr = sb.BrowserSessionManager("http://127.0.0.1:9222")
+		mgr.get_context = AsyncMock(return_value=MagicMock())
+		mgr.new_background_page = AsyncMock(return_value=blank_page)
+		mgr.get_pages = AsyncMock(return_value=[blank_page])
+		monkeypatch.setattr(sb, "session", mgr)
+		monkeypatch.setattr(sb.network_blocker, "ensure_page", AsyncMock(return_value=False))
+
+		out = await sb.new_tab()
+		blank_page.goto.assert_not_awaited()
+		blank_page.title.assert_not_awaited()
+		assert "tab_id=" in out
+
+		nav_page = MagicMock()
+		nav_page.url = "about:blank"
+		nav_page.is_closed = MagicMock(return_value=False)
+		nav_page.on = MagicMock()
+		nav_page.goto = AsyncMock(return_value=MagicMock(status=200))
+		nav_page.title = AsyncMock(return_value="Example Domain")
+		nav_page.emulate_media = AsyncMock()
+		mgr.new_background_page = AsyncMock(return_value=nav_page)
+		mgr.get_pages = AsyncMock(return_value=[nav_page])
+
+		out2 = await sb.new_tab("https://example.test")
+		nav_page.goto.assert_awaited_once()
+		nav_page.title.assert_awaited_once()
+		assert '[name="example-domain"]' in out2
+
+	asyncio.run(_run())
+
+
+def test_snapshot_js_and_wait_for_js_optimizations():
+	assert "if (window.__sbNextRef > 0) {\n\t\tcollectRefs(document, new Set());\n\t}" in sb._SNAPSHOT_JS
+	assert "if (includeIframes && window.__sbNextRef === 0)" in sb._SNAPSHOT_JS
