@@ -96,13 +96,11 @@ def test_extract_tool_formats_rows_and_null_tolerant_fields(monkeypatch):
 		assert arg["fields"]["link"] == {"mode": "attr", "selector": ".card-link", "attr": "href"}
 		assert arg["limit"] == 20
 		return {
-			"url": page.url,
-			"title": "Results",
 			"total_matched": 3,
-			"returned": 2,
+			"cols": ["title", "link", "price"],
 			"rows": [
-				{"_index": 0, "title": "Card Alpha", "link": "/a", "price": "US$10.99"},
-				{"_index": 1, "title": "Card Beta", "link": "/b", "price": None},
+				["Card Alpha", "/a", "US$10.99"],
+				["Card Beta", "/b", None],
 			],
 		}
 
@@ -113,11 +111,11 @@ def test_extract_tool_formats_rows_and_null_tolerant_fields(monkeypatch):
 		container_selector=".result-card",
 		fields={"title": "text:.card-link", "link": "@href .card-link", "price": ".card-price"},
 	))
-	assert "Extracted 2 row(s) from '.result-card'" in out
-	assert '"total_matched":3' in out
-	assert '"price":"US$10.99"' in out
-	assert '"price":null' in out
-	assert '"title":"Card Beta"' in out
+	assert "Extracted 2/3 row(s) from '.result-card'" in out
+	assert '"cols":["title","link","price"]' in out
+	assert '["Card Alpha","/a","US$10.99"]' in out
+	assert '["Card Beta","/b",null]' in out
+	assert "_index" not in out
 
 
 def _make_resolver(page):
@@ -145,11 +143,9 @@ def test_extract_tool_max_length_truncation(monkeypatch):
 
 	def handler(script, arg):
 		return {
-			"url": page.url,
-			"title": "Big",
 			"total_matched": 1,
-			"returned": 1,
-			"rows": [{"_index": 0, "blob": "x" * 5000}],
+			"cols": ["blob"],
+			"rows": [["x" * 5000]],
 		}
 
 	page.evaluate_handler = handler
@@ -166,8 +162,7 @@ def test_extract_tool_limit_clamped_and_scoping_flags(monkeypatch):
 
 	def handler(script, arg):
 		captured.update(arg)
-		return {"url": page.url, "title": "T", "total_matched": 1, "returned": 1,
-			"rows": [{"_index": 0, "t": "ok"}]}
+		return {"total_matched": 1, "cols": ["t"], "rows": [["ok"]]}
 
 	page.evaluate_handler = handler
 	monkeypatch.setattr(sb.session, "resolve_page", _make_resolver(page))
