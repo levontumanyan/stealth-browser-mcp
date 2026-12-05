@@ -69,12 +69,12 @@ def test_nav_retry_snapshot_extract_state_and_get_content(monkeypatch):
 	page2.evaluate = AsyncMock(
 		side_effect=[
 			nav_err,
-			{"url": page2.url, "title": "Order", "total_matched": 1, "returned": 1, "rows": [{"_index": 0, "price": "10.50"}]},
+			{"total_matched": 1, "cols": ["price"], "rows": [["10.50"]]},
 		]
 	)
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page2))
 	out_ext = asyncio.run(sb.extract("#form", fields={"price": "@value #price"}))
-	assert "Extracted 1 row(s)" in out_ext
+	assert "Extracted 1/1 row(s)" in out_ext
 	assert page2.evaluate.await_count == 2
 
 	page3 = _NavPage()
