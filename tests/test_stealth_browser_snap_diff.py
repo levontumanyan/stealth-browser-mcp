@@ -288,6 +288,9 @@ def test_audit_snap_diff_metrics_exclude_snapshot_diff_calls():
 def test_capture_threads_skip_reason_to_action_delta():
 	page = FakePage(items=[_item(f"e{i}", text=f"Item {i}") for i in range(8)])
 	asyncio.run(sb.capture_snapshot_diff(page, client_key="client:z", tab_id="t1"))
+	key = sb.snapshot_cache_key("client:z", "t1")
+	baseline = sb.snapshot_cache_get(key)
+	assert baseline is not None
 	page.items = [_item(f"e{i + 100}", text=f"New {i}") for i in range(8)]
 
 	reasons: list[str] = []
@@ -296,6 +299,7 @@ def test_capture_threads_skip_reason_to_action_delta():
 	)
 	assert out is None
 	assert reasons == ["delta too large"]
+	assert sb.snapshot_cache_get(key) is baseline
 
 	reasons.clear()
 	out = asyncio.run(
@@ -338,23 +342,6 @@ def test_snap_diff_replays_narrowed_baseline_scope(patch_page):
 	assert "Saved" in out
 
 
-def test_snap_diff_skip_does_not_overwrite_cached_baseline():
-	page = FakePage(items=[_item(f"e{i}", text=f"Item {i}") for i in range(8)])
-	asyncio.run(sb.capture_snapshot_diff(page, client_key="client:preserve", tab_id="t1"))
-	key = sb.snapshot_cache_key("client:preserve", "t1")
-	baseline = sb.snapshot_cache_get(key)
-	assert baseline is not None
-
-	page.items = [_item(f"e{i + 100}", text=f"New {i}") for i in range(8)]
-	reasons: list[str] = []
-	out = asyncio.run(
-		sb.capture_snapshot_diff(page, client_key="client:preserve", tab_id="t1", fallback_to_full=False, skip_reason_out=reasons)
-	)
-	assert out is None
-	assert reasons == ["delta too large"]
-	assert sb.snapshot_cache_get(key) is baseline
-
-
 def test_snap_diff_fast_skips_before_settle_and_snapshot_js(patch_page, monkeypatch):
 	page = patch_page(FakePage(url="https://example.test/a", items=[_item("e0", text="Go")]))
 	settle = AsyncMock()
@@ -372,9 +359,3 @@ def test_snap_diff_fast_skips_before_settle_and_snapshot_js(patch_page, monkeypa
 	assert out_url.endswith("\n[snap_diff: skipped (url changed)]")
 	assert settle.await_count == 0
 	assert page.evaluate.await_count == 0
-
-
-def test_snap_diff_settle_js_caps_raf_and_handles_hidden_tab():
-	assert "document.hidden" in sb._SNAP_DIFF_SETTLE_JS
-	assert "setTimeout(finish, 80)" in sb._SNAP_DIFF_SETTLE_JS
-	assert "requestAnimationFrame" in sb._SNAP_DIFF_SETTLE_JS

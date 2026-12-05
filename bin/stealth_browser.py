@@ -1564,7 +1564,7 @@ class BrowserSessionManager:
 			if self._playwright is None:
 				return
 			try:
-				pages = await self.get_pages()
+				pages = await self.get_pages(assign_ids=False)
 			except Exception:
 				return
 		unmapped = [p for p in pages if self._page_to_id.get(p) is None]
@@ -1632,7 +1632,7 @@ class BrowserSessionManager:
 			self._register_page_listeners(page)
 			self.get_tab_id(page)
 
-	async def get_pages(self) -> list[Page]:
+	async def get_pages(self, assign_ids: bool = True) -> list[Page]:
 		context = await asyncio.wait_for(self.get_context(), timeout=GET_CONTEXT_TIMEOUT_S)
 		self._prune_closed_tabs()
 		open_pages = []
@@ -1641,7 +1641,8 @@ class BrowserSessionManager:
 				if not p.is_closed():
 					self._register_page_listeners(p)
 					_attach_page_trackers(p)
-					self.get_tab_id(p)
+					if assign_ids:
+						self.get_tab_id(p)
 					open_pages.append(p)
 			except Exception:
 				continue
@@ -1738,35 +1739,40 @@ class BrowserSessionManager:
 				matched = candidate
 		return matched
 
-	def _lookup_live_tab_id(self, tab_key: str) -> Optional[Page]:
-		self._prune_closed_tabs()
-		page = self._id_to_page.get(tab_key)
-		if page is not None:
-			try:
-				is_closed = page.is_closed()
-			except Exception:
-				is_closed = True
-			if is_closed:
-				self._unregister_page(page)
-				page = None
-		if page is not None and self._browser is not None and not self._browser.is_connected():
+	def _is_live_page(self, page: Optional[Page]) -> bool:
+		if page is None:
+			return False
+		try:
+			is_closed = page.is_closed()
+		except Exception:
+			is_closed = True
+		if is_closed:
 			self._unregister_page(page)
-			page = None
-		if page is not None and self._context is not None:
+			return False
+		if self._browser is not None and not self._browser.is_connected():
+			self._unregister_page(page)
+			return False
+		if self._context is not None:
 			ctx_pages = getattr(self._context, "pages", None)
 			if isinstance(ctx_pages, (list, tuple)) and page not in ctx_pages:
 				self._unregister_page(page)
-				page = None
+				return False
+		return True
+
+	def _lookup_live_tab_id(self, tab_key: str) -> Optional[Page]:
+		self._prune_closed_tabs()
+		page = self._id_to_page.get(tab_key)
+		if not self._is_live_page(page):
+			return None
+		_attach_page_trackers(page)
 		return page
 
 	async def resolve_page(self, tab: Union[int, str] = -1, client_key: str = "default") -> Page:
 		self._touch_activity()
+		synced = False
 		if isinstance(tab, int) and tab < 0:
 			active = self.get_active_page_for(client_key)
-			if (
-				active is not None
-				and (self._browser is None or self._browser.is_connected())
-			):
+			if self._is_live_page(active):
 				_attach_page_trackers(active)
 				self.get_tab_id(active)
 				return active
@@ -1790,6 +1796,7 @@ class BrowserSessionManager:
 					raise ValueError(f"Tab '{tab}' not found or was closed.{hint}")
 				return page
 			await self.sync_tab_ids()
+			synced = True
 			named = await self._match_tab_name(tab_str.lower())
 			if named is not None:
 				return named
@@ -1800,16 +1807,14 @@ class BrowserSessionManager:
 
 		if tab < 0:
 			active = self.get_active_page_for(client_key)
-			if (
-				active is not None
-				and (self._browser is None or self._browser.is_connected())
-			):
+			if self._is_live_page(active):
 				_attach_page_trackers(active)
 				self.get_tab_id(active)
 				return active
 			return await self.get_active_page(client_key=client_key)
 
-		await self.sync_tab_ids()
+		if not synced:
+			await self.sync_tab_ids()
 		pages = await self.get_pages()
 		if tab >= len(pages):
 			hint = self._format_open_tabs_hint(pages)
@@ -2018,7 +2023,7 @@ async def status(ctx: Optional[Context] = None) -> str:
 	"""Check connection status to Stealth Browser and list all open tabs."""
 	try:
 		client_key = _session_key(ctx)
-		pages = await asyncio.wait_for(session.get_pages(), timeout=CDP_OP_TIMEOUT_S)
+		pages = await asyncio.wait_for(session.get_pages(assign_ids=False), timeout=CDP_OP_TIMEOUT_S)
 		await session.sync_tab_ids(pages)
 		active_page = session.get_active_page_for(client_key)
 		mode_str = "Headless" if session.headless else "Headed"
@@ -2251,9 +2256,9 @@ async def new_tab(
 	if page is not None and not page.is_closed():
 		await _cdp_target_id(page)
 		tab_id = session.get_tab_id(page)
-		title_match = re.search(r" - Title: '(.*)'$", result)
+		title_match = re.search(r" - Title: '(.*)'$", result, re.DOTALL)
 		if title_match is not None:
-			title = title_match.group(1)
+			title = "" if title_match.group(1) == "(Unavailable)" else title_match.group(1)
 		else:
 			try:
 				title = await asyncio.wait_for(page.title(), timeout=PAGE_TITLE_TIMEOUT_S)
@@ -2835,9 +2840,12 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		}
 	};
 
-	if (includeIframes && window.__sbNextRef === 0) {
+	if (includeIframes) {
+		const waitedFrames = (window.__sbWaitedFrames instanceof WeakSet)
+			? window.__sbWaitedFrames
+			: (window.__sbWaitedFrames = new WeakSet());
 		const frameNeedsLoad = (f) => {
-			if (!isVisible(f)) return false;
+			if (waitedFrames.has(f) || !isVisible(f)) return false;
 			try {
 				const w = f.contentWindow;
 				if (!w) return false;
@@ -2855,10 +2863,14 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		};
 		const pendingFrames = () => [...document.querySelectorAll('iframe, frame')].filter(frameNeedsLoad);
 		let pending = pendingFrames();
-		const frameDeadline = Date.now() + 400;
-		while (pending.length && Date.now() < frameDeadline) {
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			pending = pendingFrames();
+		if (pending.length) {
+			const initialPending = pending;
+			const frameDeadline = Date.now() + 400;
+			while (pending.length && Date.now() < frameDeadline) {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				pending = pendingFrames();
+			}
+			for (const f of initialPending) waitedFrames.add(f);
 		}
 	}
 
@@ -5915,7 +5927,7 @@ async def switch_tab(
 		return "Error switching tab: provide a 'tab' (or 'index') value."
 	try:
 		client_key = _session_key(ctx)
-		pages = await asyncio.wait_for(session.get_pages(), timeout=CDP_OP_TIMEOUT_S)
+		pages = await asyncio.wait_for(session.get_pages(assign_ids=False), timeout=CDP_OP_TIMEOUT_S)
 		await session.sync_tab_ids(pages)
 		if isinstance(target, str):
 			norm = target.strip().lower()
@@ -5957,7 +5969,7 @@ async def close_tab(
 		if target == -99:
 			return await close_browser(ctx=ctx) if ctx is not None else await close_browser()
 
-		pages = await asyncio.wait_for(session.get_pages(), timeout=CDP_OP_TIMEOUT_S)
+		pages = await asyncio.wait_for(session.get_pages(assign_ids=False), timeout=CDP_OP_TIMEOUT_S)
 		await session.sync_tab_ids(pages)
 		if not pages:
 			return await close_browser(ctx=ctx) if ctx is not None else await close_browser()

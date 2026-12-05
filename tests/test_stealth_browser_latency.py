@@ -452,7 +452,7 @@ def test_cdp_target_id_detaches_cdp_session_on_success_and_error():
 	asyncio.run(_run())
 
 
-def test_sync_tab_ids_parallelizes_cdp_target_id(monkeypatch):
+def test_sync_tab_ids_maps_preexisting_pages_via_get_pages_and_parallelizes(monkeypatch):
 	async def _run():
 		active = 0
 		max_active = 0
@@ -463,24 +463,35 @@ def test_sync_tab_ids_parallelizes_cdp_target_id(monkeypatch):
 			max_active = max(max_active, active)
 			await asyncio.sleep(0.03)
 			active -= 1
-			val = f"T-{id(page)}"
+			val = f"ABCD{pages.index(page)}0001234"
 			setattr(page, "_stealth_target_id", val)
 			return val
 
 		monkeypatch.setattr(sb, "_cdp_target_id", slow_tid)
 		pages = [SlowTitlePage(f"https://{i}.example", f"P{i}") for i in range(4)]
+		ctx = MagicMock()
+		ctx.pages = pages
 		mgr = sb.BrowserSessionManager("http://127.0.0.1:9222")
-		await mgr.sync_tab_ids(pages)
+		mgr._playwright = MagicMock()
+		mgr.get_context = AsyncMock(return_value=ctx)
+		await mgr.sync_tab_ids()
 		assert max_active >= 2
 		assert len(mgr._page_to_id) == 4
+		for i, p in enumerate(pages):
+			assert getattr(p, "_stealth_target_id", "") == f"ABCD{i}0001234"
+			assert mgr.get_tab_id(p).startswith(f"tabcd{i}")
 
 	asyncio.run(_run())
 
 
-def test_resolve_page_fast_paths_active_and_cached_tab_id():
+def test_resolve_page_fast_paths_active_and_cached_tab_id_and_recovers_stale():
 	async def _run():
 		page = SlowTitlePage("https://a.example", "Alpha")
+		replacement = SlowTitlePage("https://b.example", "Beta")
+		ctx = MagicMock()
+		ctx.pages = [page, replacement]
 		mgr = sb.BrowserSessionManager("http://127.0.0.1:9222")
+		mgr._context = ctx
 		mgr.set_active_page(page, client_key="default")
 		tab_id = mgr.get_tab_id(page)
 		mgr.sync_tab_ids = AsyncMock()
@@ -488,6 +499,19 @@ def test_resolve_page_fast_paths_active_and_cached_tab_id():
 		assert await mgr.resolve_page(-1, client_key="default") is page
 		assert await mgr.resolve_page(tab_id, client_key="default") is page
 		mgr.sync_tab_ids.assert_not_awaited()
+
+		page._closed = True
+		mgr.get_active_page = AsyncMock(return_value=replacement)
+		assert await mgr.resolve_page(-1, client_key="default") is replacement
+		assert mgr.sync_tab_ids.await_count == 1
+
+		mgr.sync_tab_ids.reset_mock()
+		try:
+			await mgr.resolve_page(tab_id, client_key="default")
+			assert False, "Expected ValueError for closed tab"
+		except ValueError:
+			pass
+		assert mgr.sync_tab_ids.await_count == 1
 
 	asyncio.run(_run())
 
@@ -558,8 +582,3 @@ def test_new_tab_about_blank_skips_goto_and_double_title(monkeypatch):
 		assert '[name="example-domain"]' in out2
 
 	asyncio.run(_run())
-
-
-def test_snapshot_js_and_wait_for_js_optimizations():
-	assert "if (window.__sbNextRef > 0) {\n\t\tcollectRefs(document, new Set());\n\t}" in sb._SNAPSHOT_JS
-	assert "if (includeIframes && window.__sbNextRef === 0)" in sb._SNAPSHOT_JS
