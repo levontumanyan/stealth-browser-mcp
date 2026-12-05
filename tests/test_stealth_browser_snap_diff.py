@@ -324,3 +324,57 @@ def test_type_skip_note_names_cache_miss_with_real_machinery(patch_page):
 
 	assert out.endswith("\n[snap_diff: skipped (no cached snapshot in this session)]")
 	assert "unstable" not in out and "rewrite" not in out
+
+
+def test_snap_diff_replays_narrowed_baseline_scope(patch_page):
+	page = patch_page(FakePage(items=[_item("e0", text="Save"), _item("e1", text="Cancel")]))
+	asyncio.run(sb.snapshot(selector="main", filter="Save", viewport_only=True, max_elements=20))
+	page.items = [_item("e0", text="Saved"), _item("e1", text="Cancel")]
+
+	out = asyncio.run(sb.click(selector="#save", snap_diff=True))
+
+	assert "\n[snap_diff]\n" in out
+	assert "scope changed" not in out
+	assert "Saved" in out
+
+
+def test_snap_diff_skip_does_not_overwrite_cached_baseline():
+	page = FakePage(items=[_item(f"e{i}", text=f"Item {i}") for i in range(8)])
+	asyncio.run(sb.capture_snapshot_diff(page, client_key="client:preserve", tab_id="t1"))
+	key = sb.snapshot_cache_key("client:preserve", "t1")
+	baseline = sb.snapshot_cache_get(key)
+	assert baseline is not None
+
+	page.items = [_item(f"e{i + 100}", text=f"New {i}") for i in range(8)]
+	reasons: list[str] = []
+	out = asyncio.run(
+		sb.capture_snapshot_diff(page, client_key="client:preserve", tab_id="t1", fallback_to_full=False, skip_reason_out=reasons)
+	)
+	assert out is None
+	assert reasons == ["delta too large"]
+	assert sb.snapshot_cache_get(key) is baseline
+
+
+def test_snap_diff_fast_skips_before_settle_and_snapshot_js(patch_page, monkeypatch):
+	page = patch_page(FakePage(url="https://example.test/a", items=[_item("e0", text="Go")]))
+	settle = AsyncMock()
+	monkeypatch.setattr(sb, "_settle_for_snap_diff", settle)
+
+	out_miss = asyncio.run(sb.click(selector="#go", snap_diff=True))
+	assert out_miss.endswith("\n[snap_diff: skipped (no cached snapshot in this session)]")
+	assert settle.await_count == 0
+	assert page.evaluate.await_count == 0
+
+	asyncio.run(sb.snapshot())
+	page.evaluate.reset_mock()
+	page.url = "https://example.test/b"
+	out_url = asyncio.run(sb.click(selector="#go", snap_diff=True))
+	assert out_url.endswith("\n[snap_diff: skipped (url changed)]")
+	assert settle.await_count == 0
+	assert page.evaluate.await_count == 0
+
+
+def test_snap_diff_settle_js_caps_raf_and_handles_hidden_tab():
+	assert "document.hidden" in sb._SNAP_DIFF_SETTLE_JS
+	assert "setTimeout(finish, 80)" in sb._SNAP_DIFF_SETTLE_JS
+	assert "requestAnimationFrame" in sb._SNAP_DIFF_SETTLE_JS

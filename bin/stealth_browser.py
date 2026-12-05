@@ -924,6 +924,7 @@ async def _cdp_target_id(page: Page) -> Optional[str]:
 	context = getattr(page, "context", None)
 	if context is None or not hasattr(context, "new_cdp_session"):
 		return None
+	cdp = None
 	try:
 		cdp = await asyncio.wait_for(context.new_cdp_session(page), timeout=CDP_OP_TIMEOUT_S)
 		info = await asyncio.wait_for(cdp.send("Target.getTargetInfo"), timeout=CDP_OP_TIMEOUT_S)
@@ -934,6 +935,12 @@ async def _cdp_target_id(page: Page) -> Optional[str]:
 			return value
 	except Exception:
 		pass
+	finally:
+		if cdp is not None:
+			try:
+				await asyncio.wait_for(cdp.detach(), timeout=CDP_OP_TIMEOUT_S)
+			except Exception:
+				pass
 	return None
 
 
@@ -1560,10 +1567,11 @@ class BrowserSessionManager:
 				pages = await self.get_pages()
 			except Exception:
 				return
-		for page in pages:
-			if self._page_to_id.get(page) is not None:
-				continue
-			await _cdp_target_id(page)
+		unmapped = [p for p in pages if self._page_to_id.get(p) is None]
+		if not unmapped:
+			return
+		await asyncio.gather(*(_cdp_target_id(p) for p in unmapped), return_exceptions=True)
+		for page in unmapped:
 			self.get_tab_id(page)
 
 	def reassign_tab_id(self, page: Page, tab_id: str) -> None:
@@ -1730,31 +1738,50 @@ class BrowserSessionManager:
 				matched = candidate
 		return matched
 
+	def _lookup_live_tab_id(self, tab_key: str) -> Optional[Page]:
+		self._prune_closed_tabs()
+		page = self._id_to_page.get(tab_key)
+		if page is not None:
+			try:
+				is_closed = page.is_closed()
+			except Exception:
+				is_closed = True
+			if is_closed:
+				self._unregister_page(page)
+				page = None
+		if page is not None and self._browser is not None and not self._browser.is_connected():
+			self._unregister_page(page)
+			page = None
+		if page is not None and self._context is not None:
+			ctx_pages = getattr(self._context, "pages", None)
+			if isinstance(ctx_pages, (list, tuple)) and page not in ctx_pages:
+				self._unregister_page(page)
+				page = None
+		return page
+
 	async def resolve_page(self, tab: Union[int, str] = -1, client_key: str = "default") -> Page:
 		self._touch_activity()
-		await self.sync_tab_ids()
+		if isinstance(tab, int) and tab < 0:
+			active = self.get_active_page_for(client_key)
+			if (
+				active is not None
+				and (self._browser is None or self._browser.is_connected())
+			):
+				_attach_page_trackers(active)
+				self.get_tab_id(active)
+				return active
+			await self.sync_tab_ids()
+			return await self.get_active_page(client_key=client_key)
+
 		if isinstance(tab, str):
 			tab_str = tab.strip()
 			if tab_str.lower().startswith("t"):
 				tab_key = tab_str.lower()
-				self._prune_closed_tabs()
-				page = self._id_to_page.get(tab_key)
+				page = self._lookup_live_tab_id(tab_key)
 				if page is not None:
-					try:
-						is_closed = page.is_closed()
-					except Exception:
-						is_closed = True
-					if is_closed:
-						self._unregister_page(page)
-						page = None
-				if page is not None and self._browser is not None and not self._browser.is_connected():
-					self._unregister_page(page)
-					page = None
-				if page is not None and self._context is not None:
-					ctx_pages = getattr(self._context, "pages", None)
-					if isinstance(ctx_pages, (list, tuple)) and page not in ctx_pages:
-						self._unregister_page(page)
-						page = None
+					return page
+				await self.sync_tab_ids()
+				page = self._lookup_live_tab_id(tab_key)
 				if page is None:
 					named = await self._match_tab_name(tab_key)
 					if named is not None:
@@ -1762,6 +1789,7 @@ class BrowserSessionManager:
 					hint = self._format_open_tabs_hint()
 					raise ValueError(f"Tab '{tab}' not found or was closed.{hint}")
 				return page
+			await self.sync_tab_ids()
 			named = await self._match_tab_name(tab_str.lower())
 			if named is not None:
 				return named
@@ -1781,6 +1809,7 @@ class BrowserSessionManager:
 				return active
 			return await self.get_active_page(client_key=client_key)
 
+		await self.sync_tab_ids()
 		pages = await self.get_pages()
 		if tab >= len(pages):
 			hint = self._format_open_tabs_hint(pages)
@@ -1998,7 +2027,28 @@ async def status(ctx: Optional[Context] = None) -> str:
 		if session.animations is not None:
 			anim_state = "FROZEN" if session.animations is False else "ENABLED"
 			lines.append(f"Animations: {anim_state}")
+		target_titles: dict[str, str] = {}
+		if pages and session._browser is not None and hasattr(session._browser, "new_browser_cdp_session"):
+			cdp = None
+			try:
+				cdp = await asyncio.wait_for(session._browser.new_browser_cdp_session(), timeout=CDP_OP_TIMEOUT_S)
+				res = await asyncio.wait_for(cdp.send("Target.getTargets"), timeout=CDP_OP_TIMEOUT_S)
+				for info in (res or {}).get("targetInfos", []):
+					if isinstance(info, dict) and isinstance(info.get("targetId"), str):
+						target_titles[info["targetId"]] = str(info.get("title") or "")
+			except Exception:
+				target_titles = {}
+			finally:
+				if cdp is not None:
+					try:
+						await asyncio.wait_for(cdp.detach(), timeout=CDP_OP_TIMEOUT_S)
+					except Exception:
+						pass
+
 		async def _safe_title(p: Page) -> str:
+			tid = getattr(p, "_stealth_target_id", None)
+			if isinstance(tid, str) and tid in target_titles:
+				return target_titles[tid]
 			try:
 				return await asyncio.wait_for(p.title(), timeout=2.0)
 			except Exception:
@@ -2011,7 +2061,9 @@ async def status(ctx: Optional[Context] = None) -> str:
 			media_status = " [TEXT-ONLY/MEDIA BLOCKED]" if getattr(page, "_media_blocked", False) else ""
 			animations_status = " [ANIMATIONS FROZEN]" if getattr(page, "_animations_motion", None) == "reduce" else ""
 			keep_alive_status = " [KEEP-ALIVE ACTIVE]" if keep_alive_mgr.is_active(page) else ""
-			lines.append(f"\t[{idx} | {tab_id} | {_tab_name_from_title(title)}] {title} - {page.url}{media_status}{animations_status}{keep_alive_status}{active_marker}")
+			display_title = title if len(title) <= 80 else title[:77] + "..."
+			display_url = _truncate_url(page.url, 120)
+			lines.append(f"\t[{idx} | {tab_id} | {_tab_name_from_title(title)}] {display_title} - {display_url}{media_status}{animations_status}{keep_alive_status}{active_marker}")
 		dialog_lines = []
 		unhandled = getattr(session, "_unhandled_task_exceptions", None)
 		if unhandled is not None and unhandled.get("n"):
@@ -2124,32 +2176,37 @@ async def navigate(
 		goto_outer_timeout = max(1.0, (timeout_ms / 1000.0)) + GOTO_OUTER_BUFFER_S
 		response = None
 		sw_fallback = False
-		try:
-			response = await asyncio.wait_for(
-				page.goto(url, timeout=timeout_ms, wait_until=wait_mode),
-				timeout=goto_outer_timeout,
-			)
-		except Exception as exc:
-			if "service worker requests do not have an associated frame" in str(exc).lower():
-				sw_fallback = True
-				try:
-					await asyncio.wait_for(
-						page.wait_for_load_state("domcontentloaded", timeout=min(timeout_ms, 5000)),
-						timeout=min(timeout_ms / 1000.0, 5.0) + 1.0,
-					)
-				except Exception:
-					pass
-			else:
-				raise
+		skip_blank_goto = new_tab and url == "about:blank" and (getattr(page, "url", "") or "") == "about:blank"
+		if not skip_blank_goto:
+			try:
+				response = await asyncio.wait_for(
+					page.goto(url, timeout=timeout_ms, wait_until=wait_mode),
+					timeout=goto_outer_timeout,
+				)
+			except Exception as exc:
+				if "service worker requests do not have an associated frame" in str(exc).lower():
+					sw_fallback = True
+					try:
+						await asyncio.wait_for(
+							page.wait_for_load_state("domcontentloaded", timeout=min(timeout_ms, 5000)),
+							timeout=min(timeout_ms / 1000.0, 5.0) + 1.0,
+						)
+					except Exception:
+						pass
+				else:
+					raise
 
 		if sw_fallback:
 			status = "loaded (service worker)"
 		else:
 			status = response.status if response else "loaded"
-		try:
-			title = await asyncio.wait_for(page.title(), timeout=PAGE_TITLE_TIMEOUT_S)
-		except Exception:
-			title = "(Unavailable)"
+		if skip_blank_goto:
+			title = ""
+		else:
+			try:
+				title = await asyncio.wait_for(page.title(), timeout=PAGE_TITLE_TIMEOUT_S)
+			except Exception:
+				title = "(Unavailable)"
 		try:
 			pages = await asyncio.wait_for(session.get_pages(), timeout=CDP_OP_TIMEOUT_S)
 			target_idx = pages.index(page) if page in pages else -1
@@ -2194,10 +2251,14 @@ async def new_tab(
 	if page is not None and not page.is_closed():
 		await _cdp_target_id(page)
 		tab_id = session.get_tab_id(page)
-		try:
-			title = await asyncio.wait_for(page.title(), timeout=PAGE_TITLE_TIMEOUT_S)
-		except Exception:
-			title = ""
+		title_match = re.search(r" - Title: '(.*)'$", result)
+		if title_match is not None:
+			title = title_match.group(1)
+		else:
+			try:
+				title = await asyncio.wait_for(page.title(), timeout=PAGE_TITLE_TIMEOUT_S)
+			except Exception:
+				title = ""
 		if f"tab_id={tab_id}" not in result:
 			return f'{result} (tab_id={tab_id}) [name="{_tab_name_from_title(title)}"]'
 	return result
@@ -2543,7 +2604,14 @@ def _action_delta_suffix(page: Page, before_url: str, before_dialogs: int) -> st
 	return f" | {'; '.join(notes)}" if notes else ""
 
 
-_SNAP_DIFF_SETTLE_JS = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
+_SNAP_DIFF_SETTLE_JS = (
+	"() => document.hidden ? Promise.resolve() : new Promise((done) => {"
+	" let settled = false;"
+	" const finish = () => { if (!settled) { settled = true; clearTimeout(t); done(); } };"
+	" const t = setTimeout(finish, 80);"
+	" requestAnimationFrame(() => requestAnimationFrame(finish));"
+	"})"
+)
 _SNAP_DIFF_SKIP_NOTES = {
 	"no prior snapshot": "no cached snapshot in this session",
 	"url changed": "url changed",
@@ -2566,13 +2634,31 @@ async def _snapshot_delta_for_action(
 	skip_reason_out: Optional[list[str]] = None,
 ) -> Optional[str]:
 	"""#33 integration seam: action-combined delta without full-snapshot fallbacks."""
+	tab_id = snapshot_tab_id(page)
+	cached = snapshot_cache_get(snapshot_cache_key(client_key, tab_id))
+	scope_kwargs: dict[str, Any] = {}
+	if cached is not None and isinstance(cached.scope, tuple) and len(cached.scope) == 7:
+		sel, flt, vp_only, inc_shadow, inc_iframes, inc_hrefs, max_els = cached.scope
+		scope_kwargs = {
+			"selector": sel,
+			"filter": flt,
+			"viewport_only": vp_only,
+			"include_shadow": inc_shadow,
+			"include_iframes": inc_iframes,
+			"include_hrefs": inc_hrefs,
+			"max_elements": max_els,
+		}
 	return await capture_snapshot_diff(
 		page,
 		client_key=client_key,
-		tab_id=snapshot_tab_id(page),
+		tab_id=tab_id,
 		fallback_to_full=False,
 		skip_reason_out=skip_reason_out,
+		**scope_kwargs,
 	)
+
+
+_DEFAULT_SNAPSHOT_DELTA_FOR_ACTION = _snapshot_delta_for_action
 
 
 async def _settle_for_snap_diff(page: Page) -> None:
@@ -2583,9 +2669,17 @@ async def _settle_for_snap_diff(page: Page) -> None:
 
 
 async def _snap_diff_suffix(page: Page, ctx: Optional[Context], tab: Union[int, str]) -> str:
+	client_key = _session_key(ctx)
+	if _snapshot_delta_for_action is _DEFAULT_SNAPSHOT_DELTA_FOR_ACTION:
+		cached = snapshot_cache_get(snapshot_cache_key(client_key, snapshot_tab_id(page)))
+		if cached is None:
+			return "\n" + _snap_diff_skip_note("no prior snapshot")
+		page_url = getattr(page, "url", "") or ""
+		if page_url != cached.url:
+			return "\n" + _snap_diff_skip_note("url changed")
 	await _settle_for_snap_diff(page)
 	skip_reasons: list[str] = []
-	delta = await _snapshot_delta_for_action(page, client_key=_session_key(ctx), tab=tab, skip_reason_out=skip_reasons)
+	delta = await _snapshot_delta_for_action(page, client_key=client_key, tab=tab, skip_reason_out=skip_reasons)
 	if not delta:
 		return "\n" + _snap_diff_skip_note(skip_reasons[0] if skip_reasons else None)
 	return "\n[snap_diff]\n" + delta
@@ -2673,7 +2767,9 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		}
 	};
 
-	collectRefs(document, new Set());
+	if (window.__sbNextRef > 0) {
+		collectRefs(document, new Set());
+	}
 
 	let startNode = document;
 	if (targetSelector && targetSelector !== 'body') {
@@ -2739,7 +2835,7 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		}
 	};
 
-	if (includeIframes) {
+	if (includeIframes && window.__sbNextRef === 0) {
 		const frameNeedsLoad = (f) => {
 			if (!isVisible(f)) return false;
 			try {
@@ -3745,11 +3841,10 @@ async def capture_snapshot_diff(
 			entries=normalize_snapshot_entries(elements),
 			captured_at=time.time(),
 		)
-		snapshot_cache_put(key, current)
-
 		url_str = _truncate_url(url, 160)
 		prefix = f"{action_note} | " if action_note else ""
 		if not diff:
+			snapshot_cache_put(key, current)
 			return _render_snapshot_output(
 				elements, url_str, elapsed_ms, total_matched, total_capped, include_hrefs, max_length,
 				filter_str=filter,
@@ -3763,6 +3858,7 @@ async def capture_snapshot_diff(
 				if skip_reason_out is not None:
 					skip_reason_out.append(reason)
 				return None
+			snapshot_cache_put(key, current)
 			return prefix + _render_snapshot_output(
 				elements,
 				url_str,
@@ -3775,6 +3871,7 @@ async def capture_snapshot_diff(
 				filter_str=filter,
 				trailer=trailer,
 			)
+		snapshot_cache_put(key, current)
 		if not delta.lines:
 			out = f"{prefix}Snapshot diff {url_str} ({elapsed_ms}ms): no changes ({delta.unchanged} elements unchanged)"
 			return f"{out}\n{trailer_out}" if trailer_out else out
@@ -5712,15 +5809,37 @@ async def wait_for(
 					return await new Promise((resolve) => {
 						let done = false;
 						let timer = null;
+						let throttleTimer = null;
+						let pendingCheck = false;
 						const finish = (val) => {
 							if (done) return;
 							done = true;
 							observer.disconnect();
 							if (timer !== null) clearTimeout(timer);
+							if (throttleTimer !== null) clearTimeout(throttleTimer);
 							resolve(val);
 						};
+						const check = () => {
+							if (done) return;
+							if (hasVisibleText()) {
+								finish(true);
+								return;
+							}
+							throttleTimer = setTimeout(() => {
+								throttleTimer = null;
+								if (pendingCheck) {
+									pendingCheck = false;
+									check();
+								}
+							}, 80);
+						};
 						const observer = new MutationObserver(() => {
-							if (hasVisibleText()) finish(true);
+							if (done) return;
+							if (throttleTimer !== null) {
+								pendingCheck = true;
+								return;
+							}
+							check();
 						});
 						observer.observe(target, {
 							childList: true,
