@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 SCHEMA_VERSION = 1
-CACHE_SCHEMA_VERSION = 3
+CACHE_SCHEMA_VERSION = 4
 
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 SUMMARY_DB = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
@@ -88,6 +88,10 @@ VALIDATION_RE = re.compile(
 	re.IGNORECASE,
 )
 INVALID_ARGS_TOOL_RE = re.compile(r'invalid arguments for tool \\?"([^"\\]+)\\?"', re.IGNORECASE)
+OPENCODE_VALIDATION_RE = re.compile(
+	r'invalid arguments for tool \\?"[^"\\]+\\?"\s*:\s*(?:\\n|\s)*-\s*([A-Za-z0-9_.-]+)\s*:\s*([^\n]+)',
+	re.IGNORECASE,
+)
 URL_HOST_RE = re.compile(r"https?://([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
 STEALTH_OPENCODE_RE = re.compile(
 	r"^(?:mcp__)?stealth[-_]browser(?:__|:|_|\.)([a-z0-9_]+)$",
@@ -499,10 +503,19 @@ def classify_outcome(tool: str, body: str, explicit_error: bool = False) -> Opti
 
 
 def parse_validation_signature(tool: str, body: str, raw_args: dict[str, Any]) -> str:
-	m = VALIDATION_RE.search(body)
-	field = m.group(2).strip().split()[0] if m else "unknown_field"
 	passed = ",".join(sorted(str(k) for k in raw_args.keys())) if raw_args else "none"
-	return f"{tool}: field '{field}' (passed: {passed})"
+	m = VALIDATION_RE.search(body)
+	if m:
+		field = m.group(2).strip().split()[0]
+		return f"{tool}: field '{field}' (passed: {passed})"
+	om = OPENCODE_VALIDATION_RE.search(body)
+	if om:
+		field = om.group(1).strip()
+		reason = re.split(r"\s{2,}Arguments provided|\\n", om.group(2), maxsplit=1)[0].strip()
+		if field == "root":
+			return f"{tool}: root ({reason})"
+		return f"{tool}: field '{field}' (passed: {passed})"
+	return f"{tool}: field 'unknown_field' (passed: {passed})"
 
 
 def detect_silent_param_mismatch(tool: str, raw_args: dict[str, Any]) -> Optional[str]:

@@ -135,6 +135,30 @@ class TestParseValidationSignature:
 		assert "field 'url'" in sig
 		assert "passed: timeout_ms" in sig
 
+	def test_opencode_root_expected_object_not_misreported_as_input_param(self):
+		body = (
+			'Invalid arguments for tool "stealth-browser_new_tab": - root: Expected object  '
+			'Arguments provided: "http://localhost:8099/"  Update the arguments and call the tool again.'
+		)
+		sig = sba.parse_validation_signature("new_tab", body, {"input": "http://localhost:8099/"})
+		assert sig == "new_tab: root (Expected object)"
+
+	def test_opencode_field_validation_error_extracts_field_name(self):
+		body = (
+			'Invalid arguments for tool "stealth-browser_evaluate_js": - expression: Missing key  '
+			'Arguments provided: { "code": "1+1" }  Update the arguments and call the tool again.'
+		)
+		sig = sba.parse_validation_signature("evaluate_js", body, {"code": "1+1"})
+		assert sig == "evaluate_js: field 'expression' (passed: code)"
+
+	def test_opencode_escaped_newline_validation_error(self):
+		body = (
+			'[object Object] || "fail2:Error: Invalid arguments for tool \\"stealth-browser_type\\":'
+			'\\n- selector: Missing key\\n\\nArguments provided:\\n{\\n  \\"text\\": \\"Salv"'
+		)
+		sig = sba.parse_validation_signature("type", body, {"text": "Salv"})
+		assert sig == "type: field 'selector' (passed: text)"
+
 
 class TestSilentParamMismatch:
 	def test_stale_tab_vs_index_rule_retired(self):
