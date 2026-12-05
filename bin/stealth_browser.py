@@ -2223,7 +2223,9 @@ async def navigate(
 		media_tag = " (media blocked)" if is_media_blocked else ""
 		header = f"Navigated tab [{target_idx}] to '{url}' [HTTP {status}]{media_tag} ({elapsed}ms, wait_until={wait_mode}) - Title: '{title}'"
 		if snapshot:
-			snap_out = await globals()["snapshot"](tab=-1 if new_tab else tab, ctx=ctx)
+			if new_tab:
+				await _cdp_target_id(page)
+			snap_out = await globals()["snapshot"](tab=session.get_tab_id(page), ctx=ctx)
 			return f"{header}\n{snap_out}"
 		return header
 	except (asyncio.TimeoutError, TimeoutError):
@@ -2528,8 +2530,16 @@ def _save_text_to_path(save_path: str, text: str, label: str) -> str:
 	if parent:
 		os.makedirs(parent, exist_ok=True)
 	data = text.encode("utf-8")
-	with open(dest, "wb") as f:
-		f.write(data)
+	fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+	try:
+		with os.fdopen(fd, "wb") as f:
+			f.write(data)
+	except Exception:
+		try:
+			os.close(fd)
+		except OSError:
+			pass
+		raise
 	return f"Saved {label} to {dest} ({len(text)} chars, {len(data)} bytes)"
 
 
@@ -2983,10 +2993,12 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 			const selLabel = ((selOpt ? selOpt.textContent : '') || el.value || '').trim().replace(/\s+/g, ' ');
 			if (opts.length > 0 && opts.length <= 5) {
 				const inline = opts.map((o) => (o.textContent || o.value || '').trim().replace(/\s+/g, ' ')).filter(Boolean).join('|');
-				if (inline.length <= 45) {
+				if (inline && inline.length <= 45) {
 					text = selLabel ? `${selLabel} [${inline}]` : `[${inline}]`;
-				} else {
+				} else if (inline) {
 					text = `${selLabel || '(none)'} (${opts.length} opts)`;
+				} else {
+					text = selLabel;
 				}
 			} else if (opts.length > 5) {
 				text = `${selLabel || '(none)'} (${opts.length} opts)`;
@@ -4160,6 +4172,10 @@ async def batch(
 	t0 = time.perf_counter()
 	try:
 		page = await _resolve_page(tab, ctx)
+		try:
+			tab_id: Union[int, str] = session.get_tab_id(page)
+		except Exception:
+			tab_id = tab
 		before_url = getattr(page, "url", "") or ""
 		before_dialogs = len(getattr(page, "_dialog_history", None) or ())
 		results = []
@@ -4275,17 +4291,17 @@ async def batch(
 				if wait_text or url_contains:
 					wait_sel = sel
 					if ref and not wait_sel:
-						wait_sel = f'[data-sb-ref="{ref}"]'
+						wait_sel = _ref_to_selector(ref)
 					wait_res = await wait_for(
 						selector=wait_sel,
 						text=wait_text,
 						url_contains=url_contains,
 						state=state,
 						timeout_ms=timeout,
-						tab=tab,
+						tab=tab_id,
 						ctx=ctx,
 					)
-					if wait_res.startswith("Error in wait_for:") or wait_res.startswith("Timed out"):
+					if wait_res.startswith(("Error in wait_for:", "Wait timed out")):
 						raise RuntimeError(wait_res)
 					results.append(f"[{idx}] wait_for: {wait_res}")
 				else:
@@ -4306,7 +4322,7 @@ async def batch(
 					amount=scroll_amt,
 					selector=sel,
 					ref=ref,
-					tab=tab,
+					tab=tab_id,
 					ctx=ctx,
 				)
 				if scroll_res.startswith("Error scrolling:"):
@@ -4321,7 +4337,7 @@ async def batch(
 				nav_res = await navigate(
 					url=nav_url,
 					block_media=item.get("block_media"),
-					tab=tab,
+					tab=tab_id,
 					timeout_ms=int(item.get("timeout_ms", 30000)),
 					wait_until=str(item.get("wait_until") or "domcontentloaded"),
 					ctx=ctx,
@@ -4332,11 +4348,12 @@ async def batch(
 
 			elif act == "get_content":
 				gc_sel = sel or "body"
+				gc_max = max(1, min(int(item.get("max_length") or _BATCH_EVAL_MAX_CHARS), _BATCH_EVAL_MAX_CHARS))
 				gc_res = await get_content(
 					selector=gc_sel,
-					max_length=min(int(item.get("max_length", _BATCH_EVAL_MAX_CHARS)), _BATCH_EVAL_MAX_CHARS),
+					max_length=gc_max,
 					clean=bool(item.get("clean", True)),
-					tab=tab,
+					tab=tab_id,
 					offset=int(item.get("offset", 0)),
 					filter=str(item.get("filter") or ""),
 					ctx=ctx,
@@ -4349,14 +4366,15 @@ async def batch(
 				if not ex_container or not isinstance(ex_fields, dict):
 					results.append(f"[{idx}] extract: SKIPPED (missing 'container_selector' or 'fields')")
 					continue
+				ex_max = max(1, min(int(item.get("max_length") or _BATCH_EVAL_MAX_CHARS), _BATCH_EVAL_MAX_CHARS))
 				ex_res = await extract(
 					container_selector=ex_container,
 					fields=ex_fields,
 					limit=int(item.get("limit", 20)),
 					include_shadow=bool(item.get("include_shadow", True)),
 					include_iframes=bool(item.get("include_iframes", True)),
-					tab=tab,
-					max_length=min(int(item.get("max_length", _BATCH_EVAL_MAX_CHARS)), _BATCH_EVAL_MAX_CHARS),
+					tab=tab_id,
+					max_length=ex_max,
 					ctx=ctx,
 				)
 				results.append(f"[{idx}] extract: {_truncate_text(ex_res, _BATCH_EVAL_MAX_CHARS)}")
@@ -4457,16 +4475,23 @@ _GET_CONTENT_CLEAN_JS = r"""({ sel }) => {
 			}
 			return;
 		}
+		if (tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'LI') {
+			const innerBuf = [];
+			for (const child of node.childNodes) walk(child, innerBuf);
+			const innerText = innerBuf.join('').trim();
+			if (innerText) {
+				if (buf.length && !buf[buf.length - 1].endsWith('\n')) buf.push('\n');
+				buf.push(tag === 'LI' ? '- ' : '# ');
+				buf.push(innerText);
+				buf.push('\n');
+			}
+			return;
+		}
 		if (cs === null) {
 			try { cs = window.getComputedStyle(node); } catch (_) {}
 		}
 		const isBlock = Boolean(cs && BLOCK_DISPLAY.has(cs.display));
 		if (isBlock && buf.length && !buf[buf.length - 1].endsWith('\n')) buf.push('\n');
-		if (tag === 'H1' || tag === 'H2' || tag === 'H3') {
-			buf.push('# ');
-		} else if (tag === 'LI') {
-			buf.push('- ');
-		}
 		for (const child of node.childNodes) walk(child, buf);
 		if (isBlock && buf.length && !buf[buf.length - 1].endsWith('\n')) buf.push('\n');
 	};
@@ -4519,7 +4544,10 @@ async def get_content(
 	"""Extract visible text from a tab. Supports offset (negative for tail, e.g. -3000), filter (regex/substring with context), clean=True (strips nav/hidden/whitespace), save_path (write full output to disk), or interactive_only=True (calls snapshot)."""
 	try:
 		if interactive_only:
-			return await snapshot(selector=selector, tab=tab, filter=filter, ctx=ctx)
+			snap_out = await snapshot(selector=selector, tab=tab, filter=filter, ctx=ctx)
+			if save_path and save_path.strip():
+				return _save_text_to_path(save_path, snap_out, f"interactive snapshot from '{selector}'")
+			return snap_out
 
 		page = await _resolve_page(tab, ctx)
 		is_body = selector.strip().lower() == "body"
@@ -4612,7 +4640,7 @@ def _normalize_extract_fields(fields) -> Optional[dict[str, dict[str, str]]]:
 				if m:
 					mode, selector = m.group(1), m.group(2).strip()
 				elif re.match(r"^@([\w.-]+)$", raw):
-					mode, attr = "attr", raw[1:]
+					mode, attr = "attr", raw[1:].lower()
 				elif raw in ("text", "html", "inner_html"):
 					mode = raw
 				else:
@@ -4639,7 +4667,7 @@ async def extract(
 	max_length: int = _DEFAULT_OUTPUT_MAX_CHARS,
 	ctx: Optional[Context] = None,
 ) -> str:
-	"""Extract JSON rows from containers (cards/tables/forms) across DOM/Shadow/iframes. fields: name -> 'text:.sel'|'@attr .sel' ('@value'/'@checked' for inputs)|'html:.sel'|{selector,mode,attr}."""
+	"""Extract compact columnar JSON ({cols, rows}) from containers (cards/tables/forms) across DOM/Shadow/iframes. fields: name -> 'text:.sel'|'@attr .sel' ('@value'/'@checked'/'@options' for inputs/selects)|'html:.sel'|{selector,mode,attr}."""
 	t0 = time.perf_counter()
 	try:
 		normalized = _normalize_extract_fields(fields)
@@ -4831,10 +4859,12 @@ async def scroll(
 				await loc.scroll_into_view_if_needed(timeout=4000)
 			except Exception:
 				if ref_id:
-					await page.evaluate(
+					found = await page.evaluate(
 						"({ refId }) => {\n" + _JS_FIND_REF_HELPER + "\nconst t = findByRef(document, refId, new Set()); if (t && t.scrollIntoView) t.scrollIntoView({ block: 'center' }); return Boolean(t); }",
 						{"refId": ref_id},
 					)
+					if not found:
+						raise
 				else:
 					raise
 			telem = await _scroll_telemetry(page)

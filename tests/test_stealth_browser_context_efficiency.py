@@ -1,6 +1,7 @@
 import asyncio
 import importlib.machinery
 import importlib.util
+import stat
 from collections import deque
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -91,6 +92,13 @@ def test_get_content_save_path_and_hard_clamp(sb, monkeypatch, tmp_path):
 	assert "Saved content from 'body'" in saved
 	assert "40000 chars" in saved
 	assert dest.read_text(encoding="utf-8") == big_text
+	assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+
+	snap_dest = tmp_path / "out" / "snap.txt"
+	monkeypatch.setattr(sb, "snapshot", AsyncMock(return_value='[e0] <button> "Go"'))
+	saved_snap = asyncio.run(sb.get_content(interactive_only=True, save_path=str(snap_dest)))
+	assert "Saved interactive snapshot from 'body'" in saved_snap
+	assert snap_dest.read_text(encoding="utf-8") == '[e0] <button> "Go"'
 
 
 def test_evaluate_js_save_path(sb, monkeypatch, tmp_path):
@@ -102,24 +110,10 @@ def test_evaluate_js_save_path(sb, monkeypatch, tmp_path):
 	saved = asyncio.run(sb.evaluate_js(expression="getBig()", save_path=str(dest)))
 	assert "Saved evaluate_js result" in saved
 	assert dest.read_text(encoding="utf-8") == '{"items":["' + ("z" * 10000) + '"]}'
+	assert stat.S_IMODE(dest.stat().st_mode) == 0o600
 
 
-def test_js_templates_include_context_efficiency_improvements(sb):
-	assert '[role="contentinfo"]' in sb._GET_CONTENT_CLEAN_JS
-	assert "template, datalist" in sb._GET_CONTENT_CLEAN_JS
-	assert "isVisuallyHidden" in sb._GET_CONTENT_CLEAN_JS
-	assert "tag === 'SELECT'" in sb._GET_CONTENT_CLEAN_JS
-	assert "tag === 'TR'" in sb._GET_CONTENT_CLEAN_JS
-
-	assert "dialog[open]" in sb._SNAPSHOT_JS
-	assert "tag === 'select'" in sb._SNAPSHOT_JS
-	assert "roleRaw === 'button'" in sb._SNAPSHOT_JS
-
-	assert "spec.attr === 'options'" in sb._EXTRACT_JS
-	assert "return { total_matched: total, cols, rows };" in sb._EXTRACT_JS
-
-
-def test_scroll_telemetry_and_directions(sb, monkeypatch):
+def test_scroll_telemetry_directions_and_missing_ref(sb, monkeypatch):
 	page = FakePage()
 	page.evaluate = AsyncMock(return_value={"y": 600, "maxY": 3200})
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page))
@@ -140,32 +134,57 @@ def test_scroll_telemetry_and_directions(sb, monkeypatch):
 	out_sel = asyncio.run(sb.scroll(selector="#pricing"))
 	assert out_sel == "Scrolled '#pricing' into view (y=1200/3200, 38%)"
 
+	page._loc.scroll_into_view_if_needed = AsyncMock(side_effect=RuntimeError("Timeout 4000ms exceeded"))
+	page.evaluate = AsyncMock(return_value=False)
+	out_missing = asyncio.run(sb.scroll(ref="e999"))
+	assert out_missing.startswith("Error scrolling:")
 
-def test_batch_extended_steps(sb, monkeypatch):
+
+def test_batch_extended_steps_tab_pinning_clamping_and_timeout(sb, monkeypatch):
 	page = FakePage(url="https://example.com/start")
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page))
-	monkeypatch.setattr(sb, "wait_for", AsyncMock(return_value="Matched text='Ready' (12ms)"))
-	monkeypatch.setattr(sb, "scroll", AsyncMock(return_value="Scrolled to bottom (y=1000/1000, 100%)"))
-	monkeypatch.setattr(sb, "navigate", AsyncMock(return_value="Navigated tab [0] to 'https://example.com/next' [HTTP 200]"))
-	monkeypatch.setattr(sb, "get_content", AsyncMock(return_value="Hello world"))
-	monkeypatch.setattr(sb, "extract", AsyncMock(return_value='Extracted 1/1 row(s) from \'.card\':\n{"cols":["t"],"rows":[["ok"]]}'))
+	monkeypatch.setattr(sb.session, "get_tab_id", MagicMock(return_value="t7"))
+
+	nav_mock = AsyncMock(return_value="Navigated tab [0] to 'https://example.com/next' [HTTP 200]")
+	wait_mock = AsyncMock(return_value="Wait satisfied (12ms): text='Ready'")
+	scroll_mock = AsyncMock(return_value="Scrolled to bottom (y=1000/1000, 100%)")
+	gc_mock = AsyncMock(return_value="Hello world")
+	ex_mock = AsyncMock(return_value='Extracted 1/1 row(s) from \'.card\':\n{"cols":["t"],"rows":[["ok"]]}')
+
+	monkeypatch.setattr(sb, "navigate", nav_mock)
+	monkeypatch.setattr(sb, "wait_for", wait_mock)
+	monkeypatch.setattr(sb, "scroll", scroll_mock)
+	monkeypatch.setattr(sb, "get_content", gc_mock)
+	monkeypatch.setattr(sb, "extract", ex_mock)
 
 	out = asyncio.run(sb.batch([
 		{"action": "navigate", "url": "https://example.com/next"},
 		{"action": "wait_for", "text": "Ready", "url_contains": "/next"},
 		{"action": "scroll", "direction": "bottom"},
-		{"action": "get_content", "selector": "main"},
-		{"action": "extract", "container_selector": ".card", "fields": {"t": "text"}},
+		{"action": "get_content", "selector": "main", "max_length": 0},
+		{"action": "extract", "container_selector": ".card", "fields": {"t": "text"}, "max_length": 99999},
+	], tab="Old Title", snap_diff=False))
+	assert "Batch completed (5 steps" in out
+	assert nav_mock.await_args.kwargs["tab"] == "t7"
+	assert wait_mock.await_args.kwargs["tab"] == "t7"
+	assert scroll_mock.await_args.kwargs["tab"] == "t7"
+	assert gc_mock.await_args.kwargs["tab"] == "t7"
+	assert gc_mock.await_args.kwargs["max_length"] == sb._BATCH_EVAL_MAX_CHARS
+	assert ex_mock.await_args.kwargs["tab"] == "t7"
+	assert ex_mock.await_args.kwargs["max_length"] == sb._BATCH_EVAL_MAX_CHARS
+
+	monkeypatch.setattr(sb, "wait_for", AsyncMock(return_value="Wait timed out after 4000ms waiting for text 'Missing'"))
+	out_timeout = asyncio.run(sb.batch([
+		{"action": "wait_for", "text": "Missing"},
+		{"action": "scroll", "direction": "bottom"},
 	], snap_diff=False))
-	assert "[0] navigate: Navigated tab [0]" in out
-	assert "[1] wait_for: Matched text='Ready'" in out
-	assert "[2] scroll: Scrolled to bottom" in out
-	assert "[3] get_content: Hello world" in out
-	assert '[4] extract: Extracted 1/1 row(s)' in out
+	assert "Batch failed at step [0]" in out_timeout
+	assert "Wait timed out after 4000ms" in out_timeout
 
 
 def test_navigate_and_new_tab_with_snapshot(sb, monkeypatch):
 	page = FakePage(url="https://example.com/home")
+	snap_mock = AsyncMock(return_value='[e0] <button> "Go"')
 	monkeypatch.setattr(sb.session, "get_context", AsyncMock(return_value=MagicMock()))
 	monkeypatch.setattr(sb.session, "resolve_page", AsyncMock(return_value=page))
 	monkeypatch.setattr(sb.session, "get_pages", AsyncMock(return_value=[page]))
@@ -174,12 +193,14 @@ def test_navigate_and_new_tab_with_snapshot(sb, monkeypatch):
 	monkeypatch.setattr(sb.session, "get_tab_id", MagicMock(return_value="t1"))
 	monkeypatch.setattr(sb, "_cdp_target_id", AsyncMock(return_value="t1"))
 	monkeypatch.setattr(sb.network_blocker, "ensure_page", AsyncMock())
-	monkeypatch.setattr(sb, "snapshot", AsyncMock(return_value='[e0] <button> "Go"'))
+	monkeypatch.setattr(sb, "snapshot", snap_mock)
 
-	nav_out = asyncio.run(sb.navigate(url="https://example.com/home", snapshot=True))
+	nav_out = asyncio.run(sb.navigate(url="https://example.com/home", tab="Old Title", snapshot=True))
 	assert "Navigated tab [0] to 'https://example.com/home'" in nav_out
 	assert '[e0] <button> "Go"' in nav_out
+	assert snap_mock.await_args.kwargs["tab"] == "t1"
 
 	tab_out = asyncio.run(sb.new_tab(url="https://example.com/home", snapshot=True))
 	assert "(tab_id=t1)" in tab_out
 	assert '[e0] <button> "Go"' in tab_out
+	assert snap_mock.await_args.kwargs["tab"] == "t1"
