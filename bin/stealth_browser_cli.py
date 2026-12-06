@@ -544,11 +544,11 @@ class _StdioUdsProxy:
 			params = parsed.get("params")
 			if isinstance(params, dict) and params.get("name") == "wait_for_human":
 				args = params.get("arguments")
-				raw_t = args.get("timeout_s", 180) if isinstance(args, dict) else 180
+				raw_t = args.get("timeout_s", 150) if isinstance(args, dict) else 150
 				try:
 					wait_t = float(raw_t)
 				except (TypeError, ValueError):
-					wait_t = 180.0
+					wait_t = 150.0
 				return max(self.request_timeout, wait_t + 30.0)
 		return self.request_timeout
 
