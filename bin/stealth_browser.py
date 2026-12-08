@@ -143,7 +143,7 @@ STEALTH_BROWSER_CHEATSHEET = (
 	"  Tab ids derive from the browser tab itself, so they are unique across concurrent agents; pass tab=<id> or tab=<name substring> on every call.\n"
 	"- navigate(url, block_media=None, new_tab=False, tab=-1, timeout_ms=30000, wait_until='domcontentloaded', snapshot=False)\n"
 	"- wait_for(selector='', text='', url_contains='', state='visible', timeout_ms=15000, tab=-1)\n"
-	"- wait_for_human(reason='...', url_contains='', url_not_contains='', selector='', timeout_s=180, poll_interval_s=1.5, notify=True, tab=-1)\n"
+	"- wait_for_human(reason='...', url_contains='', url_not_contains='', selector='', timeout_s=150, poll_interval_s=1.5, notify=True, tab=-1)\n"
 	"- snapshot(selector='body', max_elements=80, tab=-1, include_shadow=True, include_iframes=True, include_hrefs=False, filter='', viewport_only=False, max_length=8000, diff=True) — pass include_hrefs=True for link URLs; repeats return a delta with a self-describing header, diff=False for a full snapshot\n"
 	"  Refs are stable per document (surviving nodes keep their eN) but sparse/non-positional: e3 may appear after e7. Re-snapshot after navigation or reload.\n"
 	"- get_content(selector='body', max_length=4000, interactive_only=False, clean=True, tab=-1, offset=0, filter='', save_path='')\n"
@@ -2314,7 +2314,7 @@ async def wait_for_human(
 	url_contains: str = "",
 	url_not_contains: str = "",
 	selector: str = "",
-	timeout_s: int = 180,
+	timeout_s: int = 150,
 	poll_interval_s: float = 1.5,
 	notify: bool = True,
 	tab: Union[int, str] = -1,
@@ -2424,7 +2424,9 @@ async def wait_for_human(
 				matched_condition = f"url_not_contains='{url_not_contains}'"
 			elif selector:
 				try:
-					visible = await asyncio.wait_for(page.locator(selector).first.is_visible(), timeout=2.0)
+					base_loc = page.locator(selector)
+					target_loc = base_loc.locator("visible=true").first if hasattr(base_loc, "locator") else base_loc.first
+					visible = await asyncio.wait_for(target_loc.is_visible(), timeout=2.0)
 				except Exception:
 					visible = False
 				if visible:
@@ -2776,8 +2778,97 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		}
 	};
 
+	const resolveInputLabel = (el) => {
+		const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+		const ownerDoc = el.ownerDocument || document;
+		const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+		if (labelledBy) {
+			const parts = [];
+			for (const id of labelledBy.split(/\s+/)) {
+				if (!id) continue;
+				let refEl = null;
+				try {
+					refEl = root.getElementById ? root.getElementById(id) : root.querySelector(`#${escIdent(id)}`);
+				} catch (_) {}
+				if (!refEl && root !== ownerDoc) {
+					try { refEl = ownerDoc.getElementById ? ownerDoc.getElementById(id) : null; } catch (_) {}
+				}
+				if (!refEl && ownerDoc !== document) {
+					try { refEl = document.getElementById(id); } catch (_) {}
+				}
+				if (refEl) {
+					const t = (refEl.innerText || refEl.textContent || '').trim().replace(/\s+/g, ' ');
+					if (t) parts.push(t);
+				}
+			}
+			if (parts.length) return parts.join(' ');
+		}
+		if (el.labels && el.labels.length) {
+			for (const lbl of el.labels) {
+				const t = (lbl.innerText || lbl.textContent || '').trim().replace(/\s+/g, ' ');
+				if (t) return t;
+			}
+		}
+		if (el.id && root.querySelector) {
+			try {
+				const lbl = root.querySelector(`label[for="${escAttr(el.id)}"]`);
+				if (lbl) {
+					const t = (lbl.innerText || lbl.textContent || '').trim().replace(/\s+/g, ' ');
+					if (t) return t;
+				}
+			} catch (_) {}
+		}
+		if (el.closest) {
+			const parentLbl = el.closest('label');
+			if (parentLbl && (!parentLbl.control || parentLbl.control === el)) {
+				const t = (parentLbl.innerText || parentLbl.textContent || '').trim().replace(/\s+/g, ' ');
+				if (t) return t;
+			}
+		}
+		return '';
+	};
+
+	const getLinkFallbackLabel = (el) => {
+		const titleRaw = (el.getAttribute('title') || '').trim().replace(/\s+/g, ' ');
+		if (titleRaw) return titleRaw;
+		if (el.querySelector) {
+			const img = el.querySelector('img[alt]');
+			if (img) {
+				const alt = (img.getAttribute('alt') || '').trim().replace(/\s+/g, ' ');
+				if (alt) return alt;
+			}
+			const svgTitle = el.querySelector('svg title');
+			if (svgTitle) {
+				const st = (svgTitle.textContent || '').trim().replace(/\s+/g, ' ');
+				if (st) return st;
+			}
+		}
+		return '';
+	};
+
+	const isUnidentifiableEmptyLink = (el) => {
+		if ((el.tagName || '').toLowerCase() !== 'a') return false;
+		if ((el.innerText || el.textContent || '').trim()) return false;
+		if ((el.getAttribute('aria-label') || '').trim()) return false;
+		if (getLinkFallbackLabel(el)) return false;
+		const rawHref = (el.getAttribute('href') || '').trim();
+		const lowHref = rawHref.toLowerCase();
+		if (rawHref && rawHref !== '#' && !lowHref.startsWith('javascript:')) return false;
+		if (el.id || el.getAttribute('data-testid') || el.name) return false;
+		if (typeof el.className === 'string' && el.className.trim()) {
+			const classes = el.className.trim().split(/\s+/).filter((c) => c && !c.includes(':'));
+			for (const cls of classes.slice(0, 3)) {
+				try {
+					if (document.querySelectorAll(`a.${escIdent(cls)}`).length === 1) return false;
+				} catch (_) {}
+			}
+		}
+		return true;
+	};
+
 	const matchesFilter = (el) => {
 		if (!filterStr) return true;
+		const tn = (el.tagName || '').toLowerCase();
 		const hay = [
 			(el.innerText || el.textContent || '').trim(),
 			el.getAttribute('aria-label') || '',
@@ -2786,6 +2877,8 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 			el.id || '',
 			el.getAttribute('href') || '',
 			el.href || '',
+			(tn === 'input' && (el.type === 'radio' || el.type === 'checkbox')) ? resolveInputLabel(el) : '',
+			tn === 'a' ? getLinkFallbackLabel(el) : '',
 		].filter(Boolean).join(' ');
 		return filterRe ? filterRe.test(hay) : hay.toLowerCase().includes(filterLow);
 	};
@@ -2840,7 +2933,7 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 			seen.add(node);
 
 			try {
-				if (node.matches && node.matches(INTERACTIVE_SEL) && matchesFilter(node) && isVisible(node)) {
+				if (node.matches && node.matches(INTERACTIVE_SEL) && matchesFilter(node) && isVisible(node) && !isUnidentifiableEmptyLink(node)) {
 					totalMatched++;
 					if (collected.length < limit) {
 						collected.push({ el: node, ctx });
@@ -2986,6 +3079,13 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		assignedRefs.add(ref);
 		const tag = (el.tagName || '').toLowerCase();
 		const selector = buildSelector(el, tag, ref, ctx);
+		const elType = (el.getAttribute('type') || el.type || '').trim().toLowerCase();
+		const acRaw = (el.getAttribute('autocomplete') || '').trim().toLowerCase();
+		const isPassword = tag === 'input' && (elType === 'password' || acRaw.includes('password'));
+		const ariaRaw = (el.getAttribute('aria-label') || '').trim();
+		const placeholderRaw = (el.getAttribute('placeholder') || '').trim();
+		const roleRaw = (el.getAttribute('role') || '').trim();
+
 		let text = '';
 		if (tag === 'select') {
 			const opts = Array.from(el.options || []);
@@ -3009,9 +3109,14 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 		} else {
 			text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
 		}
-		const ariaRaw = (el.getAttribute('aria-label') || '').trim();
-		const placeholderRaw = (el.getAttribute('placeholder') || '').trim();
-		const roleRaw = (el.getAttribute('role') || '').trim();
+
+		if (tag === 'input' && (elType === 'radio' || elType === 'checkbox') && !text && !ariaRaw) {
+			text = resolveInputLabel(el).slice(0, 60);
+		}
+		if (tag === 'a' && !text && !ariaRaw) {
+			const fallbackLabel = getLinkFallbackLabel(el);
+			if (fallbackLabel) text = fallbackLabel.slice(0, 60);
+		}
 
 		const attrParts = [];
 		if (el.id && !selector.includes(`#${el.id}`) && !selector.includes(`#${escIdent(el.id)}`)) {
@@ -3033,7 +3138,7 @@ _SNAPSHOT_JS = r"""async ({ targetSelector, maxElements, includeShadow, includeI
 			attrParts.push(`placeholder="${placeholderRaw.slice(0, 40)}"`);
 		}
 		if (el.value !== undefined && el.value !== '' && tag !== 'button') {
-			attrParts.push(`val="${String(el.value).slice(0, 40)}"`);
+			attrParts.push(isPassword ? 'val="[redacted]"' : `val="${String(el.value).slice(0, 40)}"`);
 		}
 		if (ctx.inIframe) attrParts.push('[iframe]');
 		if (ctx.inShadow) attrParts.push('[shadow]');
@@ -3133,6 +3238,30 @@ _EXTRACT_JS = r"""({ containerSelector, fields, limit, includeShadow, includeIfr
 			if (containers.length >= limit) break;
 		}
 	}
+	const isPwInput = (node) => {
+		if (!node || (node.tagName || '').toLowerCase() !== 'input') return false;
+		const t = (node.getAttribute('type') || node.type || '').trim().toLowerCase();
+		const ac = (node.getAttribute('autocomplete') || '').trim().toLowerCase();
+		return t === 'password' || ac.includes('password');
+	};
+	const redactHtml = (el, inner) => {
+		const raw = inner ? el.innerHTML : el.outerHTML;
+		if (!el.querySelectorAll) return cap(raw, HTML_MAX);
+		const clone = el.cloneNode(true);
+		const nodes = isPwInput(clone) ? [clone] : [];
+		if (clone.querySelectorAll) {
+			for (const inp of clone.querySelectorAll('input')) {
+				if (isPwInput(inp)) nodes.push(inp);
+			}
+		}
+		if (!nodes.length) return cap(raw, HTML_MAX);
+		for (const inp of nodes) {
+			if (inp.hasAttribute('value') && inp.getAttribute('value') !== '') {
+				inp.setAttribute('value', '[redacted]');
+			}
+		}
+		return cap(inner ? clone.innerHTML : clone.outerHTML, HTML_MAX);
+	};
 	const cols = Object.keys(fields);
 	const rows = containers.map((c) => {
 		const row = [];
@@ -3144,11 +3273,17 @@ _EXTRACT_JS = r"""({ containerSelector, fields, limit, includeShadow, includeIfr
 				if (spec.selector) el = c.querySelector(spec.selector);
 				if (el) {
 					if (spec.mode === 'attr') {
-						if (spec.attr === 'value' && 'value' in el) {
-							val = cap(el.value !== undefined && el.value !== null ? el.value : el.getAttribute('value'), TEXT_MAX);
-						} else if (spec.attr === 'checked' && 'checked' in el) {
+						const attrLow = (spec.attr || '').toLowerCase();
+						if (attrLow === 'value' && 'value' in el) {
+							const rawVal = el.value !== undefined && el.value !== null ? el.value : el.getAttribute('value');
+							if (isPwInput(el)) {
+								val = rawVal ? '[redacted]' : '';
+							} else {
+								val = cap(rawVal, TEXT_MAX);
+							}
+						} else if (attrLow === 'checked' && 'checked' in el) {
 							val = Boolean(el.checked);
-						} else if (spec.attr === 'options' && el.options) {
+						} else if (attrLow === 'options' && el.options) {
 							const MAX_OPTS = 100;
 							const opts = [];
 							const rawOpts = Array.from(el.options);
@@ -3163,9 +3298,9 @@ _EXTRACT_JS = r"""({ containerSelector, fields, limit, includeShadow, includeIfr
 							val = cap(el.getAttribute(spec.attr), TEXT_MAX);
 						}
 					} else if (spec.mode === 'html') {
-						val = cap(el.outerHTML, HTML_MAX);
+						val = redactHtml(el, false);
 					} else if (spec.mode === 'inner_html') {
-						val = cap(el.innerHTML, HTML_MAX);
+						val = redactHtml(el, true);
 					} else {
 						val = cap((el.innerText !== undefined ? el.innerText : el.textContent) || '', TEXT_MAX);
 					}
@@ -3210,12 +3345,32 @@ _JS_FIND_REF_HELPER = r"""const findByRef = (root, refId, visited) => {
 	return null;
 };"""
 
-_JS_CLICK_REF = "({ refId }) => {\n" + _JS_FIND_REF_HELPER + r"""
+_JS_CLICK_CHECK_LABEL_HELPER = r"""const clickCheckLabelOrEl = (el) => {
+	const tag = (el.tagName || '').toLowerCase();
+	if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) {
+		const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+		let lbl = (el.labels && el.labels[0]) || null;
+		if (!lbl && el.id && root.querySelector) {
+			try {
+				const esc = String(el.id).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+				lbl = root.querySelector(`label[for="${esc}"]`);
+			} catch (_) {}
+		}
+		if (!lbl && el.closest) {
+			const parentLbl = el.closest('label');
+			if (parentLbl && (!parentLbl.control || parentLbl.control === el)) lbl = parentLbl;
+		}
+		if (lbl) { lbl.click(); return true; }
+	}
+	el.click();
+	return true;
+};"""
+
+_JS_CLICK_REF = "({ refId }) => {\n" + _JS_FIND_REF_HELPER + "\n" + _JS_CLICK_CHECK_LABEL_HELPER + r"""
 	const target = findByRef(document, refId, new Set());
 	if (!target) return false;
 	if (target.scrollIntoView) target.scrollIntoView({ block: 'center', inline: 'center' });
-	target.click();
-	return true;
+	return clickCheckLabelOrEl(target);
 }"""
 
 _JS_TYPE_REF = "({ refId, text, clearFirst, pressEnter }) => {\n" + _JS_FIND_REF_HELPER + r"""
@@ -3371,22 +3526,32 @@ async def _first_visible_locator(loc):
 
 
 async def _find_text_in_scopes(scopes: list, text: str):
-	coros = []
+	exact_coros = []
+	fuzzy_coros = []
 	for scope in scopes:
 		if hasattr(scope, "get_by_role"):
 			for role in ("button", "link", "tab", "menuitem", "option"):
 				try:
-					coros.append(_first_visible_locator(scope.get_by_role(role, name=text)))
+					exact_coros.append(_first_visible_locator(scope.get_by_role(role, name=text, exact=True)))
 				except Exception:
-					continue
+					pass
+				try:
+					fuzzy_coros.append(_first_visible_locator(scope.get_by_role(role, name=text)))
+				except Exception:
+					pass
 		if hasattr(scope, "get_by_text"):
 			try:
-				coros.append(_first_visible_locator(scope.get_by_text(text)))
+				exact_coros.append(_first_visible_locator(scope.get_by_text(text, exact=True)))
 			except Exception:
-				continue
-	if not coros:
+				pass
+			try:
+				fuzzy_coros.append(_first_visible_locator(scope.get_by_text(text)))
+			except Exception:
+				pass
+	all_coros = exact_coros + fuzzy_coros
+	if not all_coros:
 		return None
-	results = await asyncio.gather(*coros, return_exceptions=True)
+	results = await asyncio.gather(*all_coros, return_exceptions=True)
 	for cand in results:
 		if cand is not None and not isinstance(cand, BaseException):
 			return cand
@@ -3482,12 +3647,18 @@ async def _set_checked_with_fallback(
 		else:
 			await (loc.check() if state else loc.uncheck())
 		return "OK"
-	except Exception:
+	except Exception as exc:
 		current = await _checked_state(loc)
 		if current is None:
 			raise
 		if current == state:
 			return "OK (already in state)"
+		if not force and (_is_overlay_interception_error(exc) or (_is_offscreen_or_hidden_error(exc) and await _is_check_input_locator(loc))):
+			if await _click_associated_label_or_element(loc, timeout_ms):
+				after = await _checked_state(loc)
+				if after == state:
+					return "OK (label/js-click fallback)"
+			raise exc
 		await loc.click(timeout=timeout_ms, force=force)
 		after = await _checked_state(loc)
 		if after is None or after != state:
@@ -4055,11 +4226,55 @@ def _is_overlay_interception_error(exc: Exception) -> bool:
 	return _OVERLAY_INTERCEPT_MARKER in str(exc).lower()
 
 
+def _is_offscreen_or_hidden_error(exc: Exception) -> bool:
+	msg = str(exc).lower()
+	return (
+		"outside of the viewport" in msg
+		or "not visible" in msg
+		or "is hidden" in msg
+	)
+
+
+async def _is_check_input_locator(locator: Any) -> bool:
+	try:
+		target = locator.first if hasattr(locator, "first") else locator
+		return bool(
+			await asyncio.wait_for(
+				target.evaluate(
+					"el => (el.tagName || '').toLowerCase() === 'input' && (el.type === 'checkbox' || el.type === 'radio')"
+				),
+				timeout=1.5,
+			)
+		)
+	except Exception:
+		return False
+
+
+async def _click_associated_label_or_element(locator: Any, timeout_ms: int) -> bool:
+	js_timeout_ms = min(timeout_ms, _CLICK_OVERLAY_PHASE1_MS)
+	try:
+		target = locator.first if hasattr(locator, "first") else locator
+		return bool(
+			await asyncio.wait_for(
+				target.evaluate(
+					f"el => {{\n{_JS_CLICK_CHECK_LABEL_HELPER}\nreturn clickCheckLabelOrEl(el);\n}}",
+					timeout=js_timeout_ms,
+				),
+				timeout=max(1.0, js_timeout_ms / 1000.0) + 1.0,
+			)
+		)
+	except Exception:
+		return False
+
+
 async def _js_click_locator(page: Page, locator: Any, ref_id: Optional[str], timeout_ms: int) -> bool:
 	js_timeout_ms = min(timeout_ms, _CLICK_OVERLAY_PHASE1_MS)
 	try:
 		await asyncio.wait_for(
-			locator.first.evaluate("el => el.click()", timeout=js_timeout_ms),
+			locator.first.evaluate(
+				f"el => {{\n{_JS_CLICK_CHECK_LABEL_HELPER}\nreturn clickCheckLabelOrEl(el);\n}}",
+				timeout=js_timeout_ms,
+			),
 			timeout=max(1.0, js_timeout_ms / 1000.0) + 1.0,
 		)
 		return True
@@ -4077,7 +4292,7 @@ async def _click_locator_with_fallback(
 	matched: Optional[bool],
 	force: bool,
 	timeout_ms: int,
-) -> bool:
+) -> Optional[str]:
 	if force:
 		try:
 			try:
@@ -4089,35 +4304,41 @@ async def _click_locator_with_fallback(
 				await locator.click(timeout=timeout_ms, force=True)
 		except Exception:
 			if ref_id and await _js_click_ref(page, ref_id):
-				return False
+				return None
 			raise
-		return False
+		return None
 
 	first_timeout = _CLICK_OVERLAY_PHASE1_MS if timeout_ms > _CLICK_OVERLAY_PHASE1_MS else timeout_ms
 	remaining_timeout = timeout_ms - first_timeout
 	try:
 		await locator.click(timeout=first_timeout)
-		return False
+		return None
 	except Exception as exc:
 		if _is_overlay_interception_error(exc):
 			if await _js_click_locator(page, locator, ref_id, timeout_ms):
-				return True
+				return "overlay"
 			raise
+		if _is_offscreen_or_hidden_error(exc) and await _is_check_input_locator(locator):
+			if await _click_associated_label_or_element(locator, timeout_ms):
+				return "label"
 		if remaining_timeout > 0:
 			try:
 				await locator.click(timeout=remaining_timeout)
-				return False
+				return None
 			except Exception as exc2:
 				if _is_overlay_interception_error(exc2):
 					if await _js_click_locator(page, locator, ref_id, timeout_ms):
-						return True
+						return "overlay"
 					raise
+				if _is_offscreen_or_hidden_error(exc2) and await _is_check_input_locator(locator):
+					if await _click_associated_label_or_element(locator, timeout_ms):
+						return "label"
 				exc = exc2
 		if ref_id:
 			if matched is None:
 				matched = await _locator_has_match(locator)
 			if not matched and await _js_click_ref(page, ref_id):
-				return False
+				return None
 		raise exc
 
 
@@ -4194,7 +4415,7 @@ async def batch(
 					results.append(f"[{idx}] click: SKIPPED (missing 'selector', 'ref', or 'text')")
 					continue
 				loc, label, ref_id, matched = await _resolve_locator(page, selector=sel, ref=ref, text=text_target)
-				overlay_fallback = await _click_locator_with_fallback(
+				fallback_kind = await _click_locator_with_fallback(
 					page,
 					loc,
 					ref_id=ref_id,
@@ -4202,7 +4423,15 @@ async def batch(
 					force=force,
 					timeout_ms=timeout,
 				)
-				force_tag = " (force)" if force else (" (js-dispatched after overlay interception)" if overlay_fallback else "")
+				force_tag = (
+					" (force)"
+					if force
+					else (
+						" (js-dispatched after overlay interception)"
+						if fallback_kind == "overlay"
+						else (" (label/js-click fallback)" if fallback_kind == "label" else "")
+					)
+				)
 				results.append(f"[{idx}] click {label}{force_tag}: OK")
 
 			elif act == "fill":
@@ -4305,7 +4534,11 @@ async def batch(
 						raise RuntimeError(wait_res)
 					results.append(f"[{idx}] wait_for: {wait_res}")
 				else:
-					loc, label, _, _ = await _resolve_locator(page, selector=sel, ref=ref)
+					loc, label, ref_id, _ = await _resolve_locator(page, selector=sel, ref=ref)
+					if state == "visible" and sel and not ref_id:
+						base_loc = page.locator(sel)
+						if hasattr(base_loc, "locator"):
+							loc = base_loc.locator("visible=true").first
 					await loc.wait_for(state=state, timeout=timeout)
 					results.append(f"[{idx}] wait_for {label} ({state}): OK")
 
@@ -4626,7 +4859,7 @@ def _normalize_extract_fields(fields) -> Optional[dict[str, dict[str, str]]]:
 		if isinstance(spec, dict):
 			mode = str(spec.get("mode") or "text").strip().lower()
 			selector = str(spec.get("selector") or "").strip()
-			attr = str(spec.get("attr") or "").strip()
+			attr = str(spec.get("attr") or "").strip().lower()
 		elif isinstance(spec, str) and spec.strip():
 			raw = spec.strip()
 			head, sep, tail = raw.partition(" ")
@@ -4736,7 +4969,7 @@ async def click(
 		before_url = getattr(page, "url", "") or ""
 		before_dialogs = len(getattr(page, "_dialog_history", None) or ())
 		locator, label, ref_id, matched = await _resolve_locator(page, selector=sel_clean, ref=ref_clean, text=text)
-		overlay_fallback = await _click_locator_with_fallback(
+		fallback_kind = await _click_locator_with_fallback(
 			page,
 			locator,
 			ref_id=ref_id,
@@ -4744,7 +4977,15 @@ async def click(
 			force=force,
 			timeout_ms=timeout_ms,
 		)
-		force_tag = " (force)" if force else (" (js-dispatched after overlay interception)" if overlay_fallback else "")
+		force_tag = (
+			" (force)"
+			if force
+			else (
+				" (js-dispatched after overlay interception)"
+				if fallback_kind == "overlay"
+				else (" (label/js-click fallback)" if fallback_kind == "label" else "")
+			)
+		)
 		delta = _action_delta_suffix(page, before_url, before_dialogs)
 		result = f"Clicked element matching {label}{force_tag} on {page.url}{delta}"
 		if snap_diff:
@@ -6072,8 +6313,10 @@ async def wait_for(
 			rem_s = deadline - time.monotonic()
 			if rem_s <= 0:
 				raise asyncio.TimeoutError()
+			base_loc = page.locator(selector)
+			target_loc = base_loc.locator("visible=true").first if (state == "visible" and hasattr(base_loc, "locator")) else base_loc.first
 			await asyncio.wait_for(
-				page.locator(selector).first.wait_for(state=state, timeout=max(1, int(rem_s * 1000))),
+				target_loc.wait_for(state=state, timeout=max(1, int(rem_s * 1000))),
 				timeout=rem_s + 2.0,
 			)
 			matched.append(f"selector='{selector}' ({state})")
